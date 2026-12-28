@@ -1,19 +1,17 @@
-# System Architecture & Design Document — Decode the Storm
+# System Architecture & Design Document (v2) — Decode the Storm
 
-> Produced via `brainstorming` + `hackathon-analyzer` + `search-first` + `council` + `karpathy-guidelines`. This is the authoritative design spec that `docs/superpowers/plans/2026-12-28-decode-the-storm-controller.md` implements.
+> Produced via `brainstorming` + `hackathon-analyzer` + `search-first` + `council` + `karpathy-guidelines`, then hardened via adversarial verification (`receiving-code-review`) against `skyfleet/engine.py`, `skyfleet/scoring.py`, and `scenarios/pub_01..04.json`. This is the authoritative design spec for `docs/superpowers/plans/2026-12-28-decode-the-storm-controller.md`.
 
 ---
 
 ## 1. Intent, Goals, Non-Goals & Anti-Goals (`brainstorming`)
-- **Intent:** Build a podium-caliber (Top 3) single-file Python `SkyFleetController` and companion 3–5 minute explanatory video for *Decode the Storm* (60% Private 7 unseen maps / 10% Public 4 maps / 30% Video; `0.70 * Avg + 0.30 * Min`).
+- **Intent:** Build a podium-caliber (Top 3) single-file Python `SkyFleetController` and companion 3–5 minute explanatory video for *Decode the Storm* (`60%` Private 7 unseen maps / `10%` Public 4 maps / `30%` Video; `0.70 * Avg + 0.30 * Min`).
 - **Goals:**
-  1. **Zero catastrophic failures:** `0` crashes, `0` active NFZ hits, `0` invalid actions, `0` timeouts/exceptions across all 4 public maps AND 7 unseen private maps (`125.0/125.0` safety).
-  2. **Strong generalized score (`>= 700–800+` target aggregate):** High on-time `CRITICAL`/`URGENT` delivery value + SLA + uncapped early bonus, high `eff_raw` via 1–2 stop batching & wind-compensated perimeter docking, `100%` recon sweeps, and seamless hub-to-hub relays where map range demands it.
-  3. **Causal Replay Clarity:** Concise `debug_label` tags and clean deterministic decision mechanics that tell an unmistakable story in Viewer v2 Presentation Mode (`V`) for the 30% video.
-- **Non-Goals:** Overfitting parameters to `pub_01..04`, building multi-file architectures (forbidden by rules), or solving exact global 240-tick MIP/MILP (prohibited by runtime limits & no external solvers).
-- **Anti-Goals (What would make this a failure even if public score looks high):**
-  - Zeroing a single unseen private map via timeout (`> 2s` tick / `> 30s` CPU), `DRAFT_INVALID`, or unhandled exception (destroys **24% of total composite score**).
-  - Spending 4.5 hours tuning public maps (`10%` weight) and rushing the Explanatory Video (`30%` weight).
+  1. **Zero catastrophic failures:** `0` crashes, `0` active NFZ hits, `0` invalid actions, `0` timeouts/exceptions across all 4 public maps AND 7 unseen private maps (`fleet_safety == 125.0/125.0`).
+  2. **High generalized composite score (`>= 750–850+` target):** Exact projected-final economic dispatch, `1–3` stop co-directional batching, hazard-aware wind-compensated perimeter docking, mid-trip cargo-loaded pit-stop charging, multi-hop stateless monotone relays, backlog-weighted return hubs, smart recon sweeps, and safe end-of-horizon hover survival.
+  3. **Causal Replay Clarity:** Concise `debug_label` tags (`<= 32` chars) and clean deterministic decisions legible in Viewer v2 Presentation Mode (`V`) for the `30%` video.
+- **Non-Goals:** Overfitting parameters to `pub_01..04`, multi-file architectures (forbidden), or global 240-tick MIP/MILP solvers (timeout cliff).
+- **Anti-Goals:** Zeroing even 1 of 7 private maps (`-24.0%` of total competition score), or breaking the Hour-3.5 code freeze needed for the `30%` video.
 
 ---
 
@@ -21,123 +19,110 @@
 
 | Utility / Need | Existing Built-in / Allowed Lib | Decision | Rationale |
 | :--- | :--- | :--- | :--- |
-| Distance & exact segment-circle intersection | `skyfleet.helpers.distance`, `segment_intersects_circle`, `intersects_storm`, `intersects_nfz`, `in_storm`, `in_nfz` | **Adopt as-is** | Exact analytical parity with `skyfleet/engine.py`; zero code duplication. |
-| Constants & drone specs | `skyfleet.helpers.DRONE_SPECS`, `WIND_DRIFT_FACTOR`, `STORM_WIND_COUPLING`, `CHARGE_RATE_PER_TICK`, etc. | **Adopt as-is** | Single source of truth matching Engine `2.1.0`. |
-| Battery & ETA estimation | `skyfleet.helpers.estimate_battery`, `eta_ticks`, `reachable_hubs` | **Extend / Replace with `WorldPredictor`** | Built-ins explicitly ignore wind drift, moving/surging storms, NFZ slowdowns, and post-arrival hub blackouts (`API_REFERENCE.md`). Using them raw causes crashes in gales (`pub_02`) and blackout corridors (`pub_04`). |
-| Assignment / Matching | Stdlib `heapq`, `math`, `itertools`, `dataclasses`, optional `numpy` (`scipy` NOT available) | **Build Custom (Regret-2)** | Pure-Python loop-free $O(D \cdot M)$ Regret-2 matcher needs ~35 lines, zero dependencies, `< 0.2 ms/tick`, and cannot hang. |
-| Runtime guard | `time` module is **BLOCKED** by `skyfleet/security.py`! | **Build Deterministic Cap** | Fixed candidate & rollout count caps guarantee `< 10 ms/tick` AND 100% determinism (`--check`). |
+| Distance & exact segment-circle tests | `skyfleet.helpers.distance`, `segment_intersects_circle`, `intersects_storm`, `intersects_nfz`, `in_storm`, `in_nfz` | **Adopt + AABB pre-filter** | Exact parity with `engine.py`; cheap AABB check (`\|x - cx\| <= R + 50`) skips distant hazards fast. |
+| Constants & drone specs | `skyfleet.helpers.DRONE_SPECS`, `WIND_DRIFT_FACTOR`, `STORM_WIND_COUPLING`, `CHARGE_RATE_PER_TICK`, etc. | **Adopt as-is** | Single source of truth for Engine `2.1.0`. |
+| Battery & ETA estimation | `skyfleet.helpers.estimate_battery`, `eta_ticks`, `reachable_hubs` | **Replace with `WorldPredictor` + `HazardRouter`** | Built-ins ignore wind drift, moving/surging storms, NFZ slowdowns, and blackouts. |
+| Assignment / Matching | Stdlib `math`, `heapq`, `collections`, `itertools` (`scipy` unavailable) | **Build Custom (Regret-2)** | Loop-free $O(D \cdot M)$ matcher in ~35 lines, `< 0.2 ms/tick`, zero hang risk, `__slots__`/tuples for hot speed. |
+| Runtime guard | `time` module is **BLOCKED** by `skyfleet/security.py` | **2-Stage Funnel + Memoization** | Analytical pre-score -> exact rollout on top `6–8` per `(hub_id, drone_class)` + per-tick `(hub_id, drone_class, order_id)` cache guarantees `< 8s` CPU AND `100%` cross-process determinism without `import time` or Scout starvation. |
 
 ---
 
-## 3. Architecture Options Comparison (`hackathon-analyzer`)
+## 3. Architecture Options Comparison & Four-Voice Council Verdict
 
-| Dimension | Option A: Enhanced Greedy + Safety Filter | Option B (Selected): Scoped Forward-Physics + 1–2 Stop Bundler + Regret-2 Matcher + Stateless Gated Relays | Option C: Global Multi-Tick MILP / SA / MCTS |
+| Dimension | Option A: Enhanced Greedy | Option B (Selected v2): Two-Stage Forward-Physics + 1–3 Stop Bundler + Regret-2 + Pit-Stop & Multi-Hop Stateless Relays | Option C: Global MILP / SA / MCTS |
 | :--- | :--- | :--- | :--- |
-| **Sandbox & Determinism Compliance** | High | **High** (stdlib only, deterministic caps, zero `import time`) | Medium-Low (no `scipy`/`ortools`; high risk of non-deterministic or slow convergence) |
-| **Time to MVP (within 5-hr budget)** | 45 min | **90 min MVP -> 3.5 hr full freeze** | > 4 hours (risks missing video deadline) |
-| **Technical & `Worst_Map` Timeout Risk** | Very Low CPU (`< 2 ms/tick`), but **high strategic risk** on `pub_04` / `archipelago` (no relays) and `HEAVY` starvation | **Low** (`< 8 ms/tick` bounded; `SafetyShield` + `try/except` fallback guarantees `0` crashes & `0` timeouts) | **Critical Risk** (`> 2s` single-tick cliff on 205-order maps zeroes 24% of total score!) |
-| **Score Ceiling (Value, SLA, Eff, Safety, Early)** | ~550–640 (loses ~100–200 pts on relays, multi-stop `eff_raw`, and class allocation) | **~750–880+** (captures full `125` safety, `19.2u/24.2u` perimeter gain, 2-stop `eff_raw`, early recon, and bridge relays) | Theoretical high, practically crippled by 20-tick wind/order uncertainty & CPU limits |
-| **Video Demo Legibility (30% weight)** | Moderate (looks reactive) | **Excellent** (clean causal `debug_label`s: tangent NFZ detours, pre-blackout charges, 0-tick `H->S` relays, 2-stop batches) | Poor (black-box search is hard to explain visually in 90 seconds) |
+| **Sandbox & Determinism** | High | **High** (stdlib only, no `import time`, `sorted(...)` sets, `__init__ < 15 ms`) | Low (no `scipy`; timeout / convergence risk) |
+| **Time to MVP** | 45 min | **75 min MVP -> 3.5 hr hard freeze** (lean 2-file test suite) | > 4 hours (jeopardizes 30% video) |
+| **Worst-Map Timeout/Crash Risk** | Medium-High (no relays, class starvation) | **Very Low** (`< 8s` CPU via 2-stage funnel + memoization; `SafetyShield` + `try/except`) | **Critical** (`> 2s` tick cliff = `-24%` composite) |
+| **Expected Score Ceiling** | ~550–640 | **~780–900+** (full `125` safety, `65–85` `eff_raw`, late-game hover, pit-stop + relays) | Unreliable under 20-tick horizon uncertainty |
+| **Video Demo Legibility (30%)** | Moderate | **Excellent** (causal `debug_label`s: `pit_chg_H3`, `nfz_rim`, `batch3_CRIT`, `end_hover`) | Poor (opaque search) |
+
+### Four-Voice Council + Adversarial Review Synthesis
+- **Council (`Architect`, `Skeptic`, `Pragmatist`, `Critic`):** Rejected Option C and unpruned $O(N^3)$ / epsilon-auction loops; aligned on loop-free Regret-2 assignment, `HEAVY -> RUNNER -> SCOUT` draft order, perishable-first sequencing, `try/except Exception` fail-safe, synthetic 7-map stress testing, and a hard **Hour-3.5 code freeze** for the 30% video.
+- **Adversarial Verification Upgrades Integrated into v2:**
+  1. Tightened `PreValidator` to `24.995` / `19.995` + exact unrounded cargo weight sum + sequential draft-order validation (matching 3-decimal observation rounding in `engine.py:693-695`).
+  2. Fixed `WorldPredictor` to couple storms to `wind(tau + 1)` (`engine.py:1042-1043`), conditional wall-bounce sign flips, and stateful `first_warn_tick + 10` / ramp-down tracking.
+  3. Replaced running `(U_t, B_t, D_t)` finite-difference with **projected-final efficiency linearization** + Bayesian-shrunk `W_tot` (eliminating early-game `+2.05 pt` `coverage_factor` distortion on junk `STANDARD` orders).
+  4. Replaced global `MAX_ROLLOUT_EVALS = 240` with **2-stage funnel + per-`(hub, class)` memoization** (preventing Scout starvation AND keeping 205-order CPU `< 8s`).
+  5. Added **Mid-Trip Cargo-Loaded Pit-Stop Recharge** (`engine.py:1007-1017`), **1-Pad `CHARGE` Serialization**, **Hazard-Aware Rim Aiming** (storm-clipped hubs + NFZ-border orders), **Backlog-Weighted Recovery Hub**, **`O(K)` 3rd-Stop Append**, **Multi-Hop Hub BFS Relays**, and **Storm/NFZ-Verified End-of-Horizon Hover Survival** (`ticks 215..239`).
 
 ---
 
-## 4. Four-Voice Decision Council (`council` Skill)
-
-### Decision Question
-*What controller architecture, tick-0 fleet-drafting strategy, and 5-hour development workflow maximize Final Round composite score (`60%` 7 unseen private maps + `10%` 4 public maps, `0.70*Avg + 0.30*Min`, + `30%` video)?*
-
-- **Architect:** Proposed Option B — exact multi-tick forward physics rollout, 1–3 stop bundle & bridge-hub relay generation, global marginal-score assignment, and topology-aware tick-0 drafting to unify all scoring terms and eliminate crashes.
-- **Skeptic:** Challenged unpruned 3-stop rollouts ($O(N^3)$) and hand-rolled epsilon-auction loops without `scipy` (risking the 24% `Worst_Map` timeout guillotine); warned that tick-0 drafting is blind to orders so public-map specialization overfits `10%` while risking `60%`; noted general relays rot perishables (`first_loaded_tick` never resets). Recommended deterministic greedy/marginal matcher, 1–2 stop bundles, relays strictly for range gaps, and a 3.5-hour code freeze.
-- **Pragmatist:** Backed scoped Option B — 20-tick forward rollout, 1–2 stop bundler, pad-capped `~1.5x–1.8x` draft ordered feeder-before-sprinter for free 0-tick `UNLOAD->LOAD`, perishable-first sequencing, and legible causal replays to dominate the 30% video (3x Public weight).
-- **Critic:** Highlighted the 24% composite loss from a single zeroed private map, blackout/pad starvation on low-pad maps, unforecast post-20-tick storm/headwind stalls, one-way draft-index handoffs (`unloader_idx < loader_idx`), and demanded `try/except Exception` fallback plus 205-order adversarial fuzz testing.
-
-### Council Verdict (Bias-Checked Synthesis)
-- **Consensus:** Reject Option C unconditionally; enforce zero-crash forward physics, pad-capped hedged tick-0 drafting, `HEAVY -> RUNNER -> SCOUT` draft ordering, perishable-first sequencing, `try/except Exception` fallback, adversarial synthetic fuzzing, and a hard Hour-3.5 code freeze for the 30% video.
-- **Strongest Dissent Incorporated:** Both Skeptic and Critic changed the Architect's initial design in three concrete ways:
-  1. Replaced iterative epsilon-auction + 3-stop $O(N^3)$ search with **loop-free $O(D \cdot M)$ Regret-2 Global Assignment** over **pruned 1–2 stop bundles** (`TOP_K = 12`, `MAX_PAIRS = 24`) — eliminating all timeout risk AND `import time` (which `skyfleet/security.py` blocks!).
-  2. Replaced stateful inter-drone relays with **100% Stateless Monotone Gated Relays** using the engine's native `UNLOAD` (`status="AVAILABLE"`, `hub_id=H_bridge`) — impossible to strand cargo or cycle, and strictly forbidding optional relay of perishables.
-  3. Added **blind tick-0 hedging floors** (`>= 1 HEAVY, >= 1 RUNNER, >= 1 SCOUT` whenever `budget >= 340`) instead of aggressive biome overfitting.
-- **Recommendation:** Build **Scoped Deterministic Architecture B** with the 6 internal modules specified below.
-
----
-
-## 5. Module Decomposition & Data Flow (Single File `<team_code>.py`)
+## 4. Module Decomposition & Data Contracts (Single File `<team_code>.py`)
 
 ```mermaid
 flowchart TD
-    CFG["config (Tick 0)"] --> DRAFT["1. TopologyFleetDrafter\n(Pad-capped, HEAVY->RUNNER->SCOUT)"]
-    STATE["state (Tick t)"] --> PRED["2. WorldPredictor\n(Wind + Wind-Coupled Surging Storms + NFZ/Blackout Timelines)"]
-    PRED --> ROUTE["3. HazardRouter\n(Wind-Compensated 19.2u/24.2u Perimeter Aim + Tangent NFZ/Storm Detours)"]
-    ROUTE --> GEN["4. CandidateGenerator\n(1-2 Stop Bundles, Perishable-First, Recon Sweeps, Stateless Monotone Relays)"]
-    GEN --> DISP["5. Regret2Dispatcher\n(Exact Scoring Marginal Rate / Eff-Tick, Hysteresis, Pad-Aware Charging)"]
-    DISP --> SHIELD["6. SafetyShield & PreValidator\n(1-Step PNR Override, Zero-Invalid Check, try/except Fallback)"]
-    SHIELD --> OUT["list[dict] Actions + debug_label"]
+    CFG["Tick-0 config (budget, hubs/pads, default_fleet, recon, biome)"] --> DRAFT["1. TopologyFleetDrafter\n(Full-budget spend, default_fleet heavy hedge, HEAVY->RUNNER->SCOUT)"]
+    STATE["Tick-t state (drones, orders, wind_forecast, hazards)"] --> PRED["2. WorldPredictor\n(wind(tau+1) storms, conditional bounces, first_warn+10 surge, NFZ/blackout)"]
+    PRED --> ROUTE["3. HazardRouter\n(Hazard-aware 19.2u/24.2u rim, clamped aim, guarded crabbing, 4-pt detour)"]
+    ROUTE --> GEN["4. CandidateGenerator\n(2-stage funnel + memoization, 1-2 stop + O(K) 3rd-stop, pit-stop, BFS relay, smart recon)"]
+    GEN --> DISP["5. Regret2Dispatcher\n(Projected-final ScoreRate, Bayesian W_tot, backlog return hub, 1-pad charge serialization)"]
+    DISP --> SHIELD["6. SafetyShield & Sequential PreValidator\n(Post-deliver weight RTB, end-game hover, 24.995/19.995, D01..D14 order, try/except)"]
+    SHIELD --> OUT["Plain list[dict] actions + causal debug_label"]
 ```
 
-### Module Contracts (All Inside `<team_code>.py`)
+### Module 1: `TopologyFleetDrafter` (`select_fleet(self, config) -> list[dict] | None`)
+- **Simple, Robust Geometry (No fragile Voronoi/MST):** Compute `P_total = sum(h["charge_pads"])`, `max_hub_dist` (max pairwise hub distance, `0.0` if 1 hub), hub centroid offset from `(500, 500)`, `has_recon = len(initial_recon_zones) > 0`, and `default_heavy = count(HEAVY in default_fleet)`.
+- **Low-Budget Tiers & Free-Battery Budget Spend:**
+  - Never leave `>= 80` credits unspent when `len(draft) < max_fleet_size`! Unused budget scores `0`, docked `IDLE` costs `0` battery/`0` safety, and every extra drone starts at tick 0 with a free full battery (`+85` to `+155` energy).
+  - If `budget >= 230` and `max_fleet_size >= 2`: guarantee `>= 1 HEAVY` and `>= 1 SCOUT` (if `budget >= 340` and `max_fleet_size >= 3`, guarantee `>= 1 HEAVY, 1 RUNNER, 1 SCOUT`).
+  - **Heavy-Map Hedge:** Enforce `min_heavy = max(topology_heavy, default_heavy)` whenever affordable (`150 * min_heavy <= budget - (80 if has_recon else 0)`).
+  - **Low-Pad Strategy (`P_total <= 6`):** Shift target mix heavily toward big-battery `HEAVY` (`155` bat) and `RUNNER` (`115` bat) first, then spend any remaining credits (`>= 80`) up to `max_fleet_size` rather than wasting budget!
+  - **Long-Range Strategy (`max_hub_dist > 480` or centroid offset `> 180` or `biome in ("mountain_frontier", "archipelago")`):** Favor `HEAVY`/`RUNNER` range + `2–3` `SCOUT`s for fast recon & eastern spokes.
+- **Strict Draft Order:** Sort `HEAVY` -> `RUNNER` -> `SCOUT` (`D01_H..` before `RUNNER`/`SCOUT`) for 0-tick `UNLOAD -> LOAD`.
+- **Safe Hub Placement:** Distribute proportionally to `max(1, h["charge_pads"])` (guards `0`-pad hubs!), placing `>= 1 SCOUT` at the hub closest to the earliest recon zone. Wrap in `try/except Exception: return None`.
 
-#### Module 1: `TopologyFleetDrafter` (`select_fleet(self, config) -> list[dict] | None`)
-- **Inputs:** `config["fleet_budget"]`, `config["max_fleet_size"]`, `config["hubs"]`, `config["initial_recon_zones"]`, `config["biome"]`.
-- **Algorithm:**
-  1. Compute `P_total = sum(h["charge_pads"])`, `P_surviving = P_total - max(h["charge_pads"])` (if `len(hubs) > 1` else `P_total`), and sample a `10 x 10` grid over `[50, 950]^2` to measure `D_90` (90th-percentile distance to nearest hub) and `D_mst` (max MST edge between hubs).
-  2. Set `pad_cap = min(max_fleet_size, max(3, int(round(1.75 * P_total))))` (further tightened if `P_surviving <= 3`, e.g., `pub_03` `2/2/1` -> cap `9` drones so drones carry larger `115/155` batteries instead of `12` tiny Scouts queueing for `3` pads!).
-  3. **Hedged Floors:** If `budget >= 340` and `pad_cap >= 3`, start with `[HEAVY, RUNNER, SCOUT]`.
-  4. **Adaptive Mix Target:**
-     - Long-range / relay topology (`D_90 > 380` or `D_mst > 420` or `biome in ("mountain_frontier", "archipelago")`): target ~`30% HEAVY / 45% RUNNER / 25% SCOUT` by budget.
-     - Pad-constrained topology (`P_total <= 6`): target ~`28% HEAVY / 47% RUNNER / 25% SCOUT` (deeper batteries ride through blackouts).
-     - Standard balanced topology: target ~`25% HEAVY / 45% RUNNER / 30% SCOUT`.
-     - Fill remaining budget up to `pad_cap`, then greedily upgrade `SCOUT -> RUNNER` (`+30 cr`) or `RUNNER -> HEAVY` (`+40 cr`) to spend `>= 96%` of `fleet_budget` without violating `pad_cap`!
-  5. **Strict Draft Order Invariant:** Sort list strictly `HEAVY`, then `RUNNER`, then `SCOUT` so `D01_H..` always execute BEFORE `RUNNER`/`SCOUT` for **0-tick `UNLOAD -> LOAD` handoffs**.
-  6. **Hub Placement:** Distribute proportionally to `charge_pads` (tie-break by Voronoi coverage & proximity to `initial_recon_zones`, ensuring at least 1 `SCOUT` spawns nearest to any early recon zone!).
-  7. **Fail-Safe:** Validate `1 <= len(draft) <= max_fleet_size` and `total_cost <= budget`; on any anomaly or exception, return `None`.
+### Module 2: `WorldPredictor` (Exact Engine `2.1.0` Parity)
+- Keep persistent lightweight state on `SkyFleetController`: `first_warn_tick[storm_id]` and `prev_radius[storm_id]`.
+- Precompute horizon arrays for `tau = t .. t + H` (`H = 55`) using compact tuples (`__slots__`):
+  1. `wind_at(tau)`: exact `state["wind"]` + `wind_forecast` up to `t + 20`, holding last known vector beyond `+20`.
+  2. `storms_at(tau)`: **step `tau -> tau + 1` using `wind_at(tau + 1)`** (`engine.py:1042-1043`!), bounce with exact conditional sign (`if nx < 0: nx = -nx; if vx < 0: vx = -vx`; `if nx > 1000: nx = 2000 - nx; if vx > 0: vx = -vx`). For radius: during `"WARNING"`, hold `base_radius` until `tau >= first_warn_tick + 10`, then ramp at `(target_r - base_r) / 5.0` per tick; during `"SURGE"`, if `obs_r < prev_r - 1e-3`, ramp *down* toward `base_radius` instead of up!
+  3. `active_nfzs_at(tau)`: NFZs with `start_tick <= tau <= end_tick`.
+  4. `hub_outage_at(hub_id, tau)`: True iff visible blackout covers `tau`.
 
-#### Module 2: `WorldPredictor`
-- **State:** Precomputed horizon arrays for ticks `t .. t + H` (`H = 55`):
-  - `wind_at(tau)`: exact `wind_schedule` from `state["wind"]` + `state["wind_forecast"]` (`<= t + 20`), holding last known wind beyond `+20`.
-  - `storms_at(tau)`: exact step-by-step wind-coupled drift `(vx + 0.15 * wind.vx, vy + 0.15 * wind.vy)` with wall bounces on `[0, 1000]`; for any storm with `surge_status in ("WARNING", "SURGE")`, conservatively ramp `radius` toward `target_radius` at `(target_radius - base_radius) / 5.0` per tick.
-  - `active_nfzs_at(tau)`: NFZs with `start_tick <= tau <= end_tick`.
-  - `hub_outage_at(hub_id, tau)`: True iff visible blackout covers `tau`.
+### Module 3: `HazardRouter`
+- **Hazard-Aware Rim Aiming (`aim_rim_point`):**
+  - Sample candidate points around the `19.2 u` delivery rim (or `24.2 u` hub dock rim, `sensor_radius - 4.0` recon rim) biased toward `(start -> target -> next_xy)` and filter for points **outside active NFZs** (recovers NFZ-border orders like the `2` in `pub_01`) and **outside storms** (recovers storm-clipped hubs like `H2` across `103` ticks in `pub_01`, `57` in `pub_02`, `33` in `pub_04`!).
+- **Wind-Compensated Aiming + Edge-Clamp Inward Fallback + Guarded Crabbing (`wind_compensated_cmd`):**
+  - Arrival step (`hypot(Q - W - start) <= eff_speed`): compute `cmd = clamp(Q - W, 0.0, 1000.0)`, then forward-simulate exact `(nx, ny)`. If edge clamping pushes `dist(nx, ny, target) > stop_radius`, shift `Q` inward toward `(target.x, target.y)` center and re-clamp so arrival stays strictly inside `stop_radius`!
+  - Cruise step (`hypot(Q - W - start) > eff_speed`): decompose wind `W` perpendicular to desired heading `h = unit(Q - start)` as `W_perp`; set `sin_a = max(-0.95, min(0.95, -W_perp / max(1e-6, eff_speed)))`, `cos_a = math.sqrt(1.0 - sin_a * sin_a)` (never `sqrt(negative)` even when `HEAVY` is inside storm+NFZ!), and clamp the crabbed `cmd = start + eff_speed * u_crab` to `[0.0, 1000.0]`.
+- **4-Waypoint Offset Detours + AABB Fast-Reject (`plan_leg`):**
+  - Roll out direct leg with AABB hazard check (`|x - cx| <= R + 50 and |y - cy| <= R + 50`) before `segment_intersects_circle`.
+  - On first blocking active/imminent NFZ or storm `(cx, cy, R)`, evaluate **4 fixed perpendicular/diagonal offset waypoints** at radius `R + 12.0` (clamped to `[10.0, 990.0]`, handles starting inside a circle cleanly) and return best `(ok, ticks, battery, nfz_hits, end_x, end_y, first_cmd, swept_recons)`.
 
-#### Module 3: `HazardRouter`
-- **Wind-Compensated Perimeter Docking (`aim_step`):**
-  - Given target circle `(tx, ty, R_stop)` (`R_stop = 19.2` for delivery, `24.2` for hub docking, `sensor_radius - 4.0` for recon sweep) and optional next waypoint `P_next`, pick aim point `Q` on the perimeter facing `start` (or midway toward `P_next` if `start` is close).
-  - Compute `W = (0.35 * wind.vx, 0.35 * wind.vy)`.
-  - If `hypot(Q - W - start) <= eff_speed`: command `cmd = clamp(Q - W, 0.0, 1000.0)` so the drone lands **at `Q` with zero wasted overshoot**, saving up to `43.4` units (~17% battery & 1–2 ticks) per round trip while `useful_work` credits full center-to-center distance!
-  - Otherwise step along the wind-compensated heading toward `Q` (checking that the exact 1-step segment `(start -> nx, ny)` avoids all active NFZs).
-- **Tangent Detour Waypoints (`simulate_leg` & `plan_leg`):**
-  - First roll out direct leg `start -> target` tick-by-tick using `WorldPredictor`.
-  - If any step intersects an active NFZ `(cx, cy, R)` (or intersects a storm), generate 2 geometric tangent bypass waypoints at radius `R + 10.0` (left & right perpendicular offsets, clamped to `[10, 990]`), roll out each bypass candidate, and return the best `(ticks, battery_used, nfz_hits, first_move_xy, end_xy, swept_recon_ids)` tuple.
-  - **NFZ Policy:** Active NFZ hits incur an enormous virtual penalty (`-1000` utility) so NFZ-free detours ALWAYS win unless every NFZ-free route crashes!
+### Module 4: `CandidateGenerator` (Two-Stage Funnel + Memoization)
+1. **Stage 1 (Fast `O(1)` Analytical Pre-Score):** At each hub `H` and each drone class `C`, quickly score all feasible `AVAILABLE` orders (`weight <= max_payload`) using straight-line wind-adjusted ETA, priority/freshness, and single-line hazard flag -> keep top `TOP_K = 10` single orders + top `16` co-directional 2-stop pairs (`dist <= 240` or cosine `>= 0.70`, **perishables sequenced FIRST**).
+2. **Stage 2 (Memoized Exact Rollout on Top `6–8` per `(hub_id, drone_class)`):**
+   - Memoize `plan_leg` within tick `t` by `(hub_id, drone_class, target_key)` so sibling drones at the same hub reuse identical leg rollouts!
+   - **$O(K)$ Greedy 3rd-Stop Append (`HEAVY`/`RUNNER`):** For the top `2` rolled-out 2-stop bundles with remaining payload (`free_w >= 1.5`), scan remaining hub orders within `180 u` of stop 2 and test appending the single best non-SLA-breaking 3rd stop (`< 0.05 ms`, pushes `eff_raw` to `65–85+`).
+   - **Mid-Trip Pit-Stop Recharge (`engine.py:1007-1017`):** When a direct delivery from `H_cur` to a far drop (`> 450 u`) fails battery check OR when a powered intermediate hub `H_pit` sits near the corridor (`dist(H_cur, H_pit) + dist(H_pit, drop) <= 1.25 * dist(H_cur, drop)`), evaluate flying `H_cur -> H_pit` **with cargo loaded**, charging `k` ticks at `H_pit` (accounting for exact perishable freshness decay during `k` ticks!), and delivering `H_pit -> drop -> H_ret`!
+   - **Multi-Hop Stateless Monotone Relays (`H_cur -> H_bridge`):** Precompute hub-to-hub BFS reachability graph (`<= 8` hubs). Generate a `RELAY` task ONLY when:
+     - `H_bridge` lies on a feasible multi-hop path to `o.drop` AND `dist(H_bridge, o.drop) <= 0.62 * dist(H_cur, o.drop)` and `< dist(H_cur, o.drop) - 180.0` (strictly acyclic!).
+     - **Gate 1 (Range-Impossible Single-Hop & No Direct Pit-Stop for Lightest Class):** Or **Gate 1b (Opportunistic Trunk Relay):** Non-perishable batch of `1–3` orders ONLY when an idle/soon-idle capable sprinter (`idx > idx_trunk` or within `<= 6` ticks) is at/near powered `H_bridge`.
+     - **Explicit Relay Objective:** Score the `RELAY` task using its **discounted 2-leg value**:
+       $$\text{RelayRate} = 0.88 \cdot \frac{\Delta \text{RewardPts}(t_{\text{leg1}} + 1 + \text{eta}_{\text{leg2}}) + \Delta \text{EffPts}_{\text{2leg}}}{\text{eff\_ticks}_{\text{leg1}} + \text{eff\_ticks}_{\text{leg2}}}$$
+   - **Smart Recon Sweeps:** Generate virtual `SCAN(rz)` tasks for active (or `<= 4` ticks pre-stage) unscanned recon zones with `max_ticks - tick >= 22`, weighting higher when the nearest/receiving hub is NOT in `"OUTAGE"` and has `>= 1` capable drone ready (maximizing `rel_deadline` utilization).
 
-#### Module 4: `CandidateGenerator`
-For each hub `H` (capped deterministically at `TOP_K = 12` orders per hub, sorted by urgency/priority/value):
-1. **1-Stop Deliveries:** `(H -> o1 -> best_recovery_hub)`.
-2. **Pruned 2-Stop Bundles:** Up to `MAX_PAIRS = 24` pairs `(o1, o2)` with `w1 + w2 <= max_payload` and `dist(o1, o2) <= 240` (or cone angle `< 45 deg`). Evaluate both visit permutations; enforce **perishable-first ordering** whenever one order is perishable and one is not.
-3. **Recon Sweep Tasks:** For each active (or activating within `<= 4` ticks) unscanned recon zone `rz` with `max_ticks - tick >= 22`, generate a virtual sweep task targeting `sensor_radius - 4.0` from `(rz.x, rz.y)` (plus piggyback credit on any normal delivery whose segment naturally sweeps `rz`).
-4. **Stateless Monotone Gated Relay Tasks (`H_cur -> H_bridge`):**
-   - Only generated when `len(hubs) >= 2` and `dist(H_bridge, o.drop) <= 0.62 * dist(H_cur, o.drop)` AND `dist(H_bridge, o.drop) < dist(H_cur, o.drop) - 180.0`.
-   - **Gate 1 (Hard Range Necessity):** Direct `H_cur -> o.drop -> any_hub` fails safe battery check for the lightest weight-capable class, while 2-leg relay is feasible & within `expire_tick`.
-   - **Gate 2 (Non-Perishable Trunk Batch):** `o` is non-perishable, `H_cur` has `>= 5` waiting orders, `H_bridge` is NOT in outage at arrival, and a `HEAVY`/`RUNNER` can batch `2..4` orders bound for `H_bridge` (`<= max_payload`) arriving before `deadline_tick - eta(H_bridge, o.drop) - 2`.
-   - **Zero-Tick Handoff Awareness:** When an earlier-index drone executes `UNLOAD(H_bridge, oids)` on tick `t`, add `oids` to `virtual_available[H_bridge]` for later-index drones (`idx_loader > idx_unloader`) on tick `t`!
+### Module 5: `Regret2Dispatcher` (Exact Projected-Final Economic Objective)
+- **Projected-Final Linearization (Zero Early-Game Distortion):**
+  - **Bayesian-Shrunk `W_tot`:** Anchor total map weighted reward as:
+    $$\hat{W}_{\text{tot}} = \frac{60 \cdot 48000 + t \cdot W_{\text{rate\_extrap}}(t)}{60 + t} + 450 \cdot N_{\text{unscanned\_hidden}}$$
+  - **Projected Efficiency Marginal Gain (No Phantom `coverage_factor` Spike!):**
+    $$\Delta \text{Eff}_{\text{final}} = \frac{175 \cdot 32 \cdot \hat{r}}{(\hat{r} + 32)^2 \cdot \hat{B}_{\text{final}}} \cdot \left(\frac{\Delta U}{\hat{r}} - \Delta B\right)$$
+    where $\hat{r} = \text{clamp}(U_t / \max(1, B_t), 35.0, 80.0)$ and $\hat{B}_{\text{final}}$ blends `3800 * (fleet_budget / 1000)` with `B_t * max_ticks / max(40, t)`. Only include a modest coverage boost if projected final deliveries `< 0.35 * est_total_orders`.
+  - **End-of-Horizon `recharge_ticks -> 0`:** Compute `rem_after = max(0, max_ticks - 1 - t_return)`; set `recharge_ticks = 0.0` if `rem_after <= 12` else `(delta_bat / 9.0) * pad_pressure_mult * min(1.0, rem_after / 25.0)`.
+  - **`ScoreRate`:** `(delta_reward_pts + delta_eff_pts) / max(1.0, flight_ticks + recharge_ticks)`, with deadline-rescue boost (`<= 1.25x`) for expiring on-time `CRITICAL`/`URGENT` orders and `+8%` hysteresis on committed empty transit.
+- **Backlog-Weighted Recovery Hub:** Score reachable return hubs by `(powered_open_pad_bonus) + (waiting_class_value / (nearby_capable_drones + 1)) - return_cost_pts`, slashing empty ferry flights.
+- **Loop-Free Regret-2 Matching:** Rank tasks by `best_rate + 0.5 * (best_rate - second_best_rate)` with deterministic `(-priority, task_id, drone_id)` tie-breaks.
+- **1-Pad `CHARGE` Serialization & Blackout Pre-Charge:** At each powered hub, emit `CHARGE` for **at most `hub["charge_pads"]` drones** (preferring drones closest to launch-ready or carrying/assigned to urgent work, plus pre-charging to `>= 88%` when `power_status == "WARNING"` and `blackout_in <= 10`); emit docked `IDLE` (`0` drain) for surplus docked drones so 2 drones never ping-pong on a 1-pad hub!
 
-#### Module 5: `Regret2Dispatcher`
-- **Exact Marginal ScoreRate Function (from `skyfleet/scoring.py`):**
-  - Track running `U_est = useful_work_so_far`, `B_est = battery_used_so_far`, `D_est = delivered_count_so_far`, `W_tot = estimated_total_weighted` (bootstrapped at `42,000` and smoothly updated from observed spawn rate + hidden counts).
-  - For each `(drone, task)` feasible rollout (`arrival_bat >= 4.0 + 0.25 * max(0, ticks - 20)` at a powered hub, or `>= 2.5` at a soon-restoring hub):
-    - `delta_reward_pts`: exact `delivery_value (450)` + `ontime_sla (250)` + `early_bonus (+60)` using predicted `freshness(t_deliv)` and `on_time vs grace (0.5 * 450)` cliff!
-    - `delta_eff_pts`: exact finite-difference delta in `175 * (U / (U + 32 * B)) * coverage_factor(D)`.
-    - `deadline_rescue_boost`: modest multiplier (`1.0` to `1.25`) when an on-time `CRITICAL`/`URGENT` order has `< 8` ticks of SLA slack left before falling off the 68% cliff.
-    - `effective_ticks = flight_ticks + (battery_used / 9.0) * pad_pressure_mult` (where `pad_pressure_mult = 1.0` normally, `1.35` when powered pads are scarce!).
-    - `score_rate = (delta_reward_pts + delta_eff_pts) / max(1.0, effective_ticks)`.
-- **Regret-2 Global Assignment (Loop-Free, $O(D \cdot M)$):**
-  - Loaded drones execute their committed cargo delivery (dynamically re-optimizing stop order / NFZ detour / recovery hub each tick).
-  - For free/unloaded drones & available tasks: iteratively pick the unassigned task with highest **Regret-2 priority** `best_rate + 0.5 * (best_rate - second_best_rate)` (so `> 7.5 kg` orders where only `HEAVY` has nonzero rate get assigned to `HEAVY` FIRST before `HEAVY` steals `SCOUT` orders!), breaking ties deterministically by `(-score_rate, task_id, drone_id)`.
-  - Apply `+8%` hysteresis bonus to an empty drone's in-flight `seek_hub` / `scan_rz` commitment to eliminate mid-air oscillation.
-- **Proactive Blackout & Pad-Aware Charging:**
-  - If a hub shows `power_status == "WARNING"` (`blackout_in <= 10`) and a docked drone has `battery < 0.88 * max_battery`, prioritize `CHARGE` pre-fill before the blackout hits!
-  - Track `charge_slots_used[hub_id]` per tick; if a hub's pads are full (`>= charge_pads`), prefer dispatching a moderately charged drone (`>= 50%` battery) on a short profitable delivery over sitting in `WAITING_PAD`, or route an airborne low-battery drone to an alternate powered hub with an open pad.
-
-#### Module 6: `SafetyShield` & `PreValidator`
-- **1-Step Point-of-No-Return (PNR) Check:** For every non-docked action proposed for drone `d`, simulate tick `t` -> `d_next`, then verify at least one hub is reachable from `d_next` at tick `t + 1` with `>= 2.5` battery (preferring NFZ-free + powered hubs; falling back to nearest outage hub before ever allowing a crash). If PNR would be breached, override with `rtb_shield` toward the safest hub!
-- **Pre-Validator Gate:** Strictly verify every emitted dict matches `skyfleet/validator.py` + `engine.py` constraints (`type(actions) is list`, unique `drone_id`, finite `[0, 1000]` coords, exact `<= 25.0 - 1e-4` hub radius, `<= 20.0 - 1e-4` delivery radius, order in `AVAILABLE` at `hub_id` & fits `max_payload`, `debug_label <= 32` chars).
-- **Top-Level Fail-Safe:** `decide()` wraps the entire planner in `try: ... except Exception:` falling back to a 20-line zero-crash `safe_fallback(state)` (deliver if within `20u`, charge if docked & powered & `< max_battery`, else move to nearest hub).
+### Module 6: `SafetyShield` & Sequential `PreValidator`
+- **Fast-Path + 1-Step PNR Override (`SafetyShield.enforce`):**
+  - **Fast-path:** If `battery > 1.8 * straight_rtb_bat + 25.0` AND no active/warning NFZ intersects the straight return segment, skip full multi-hub rollout (`< 0.01 ms`).
+  - **Post-`DELIVER` Weight Subtraction:** When evaluating `DELIVER(oid)`, compute return battery using `exact_payload - order["weight"]` (`0.0` deliver drain if within `24.995 u` of any hub; strictly `battery > deliver_drain + 0.01` airborne).
+  - **End-of-Horizon Hover Survival (`tick >= 215`):** If no hub RTB is needed to survive until tick `239`, allow finishing a profitable drop AND hovering in place ONLY when `WorldPredictor` verifies staying at `(end_x, end_y)` (or 1-step clear of any active/warning NFZ) across all remaining ticks `t_after_drop .. max_ticks - 1` incurs `0` NFZ hits and ends with `battery > 1.5` (accounting for `2.4x` storm hover drain if any storm crosses `(end_x, end_y)`!).
+  - **Outage Fallback:** Prefer NFZ-free powered hubs -> NFZ-free outage hubs (dock `IDLE` at `0` drain) -> NFZ-crossing hub ONLY if every NFZ-free route crashes.
+- **Sequential Draft-Order `PreValidator` (`D01 .. D14`):**
+  - Validate actions in exact engine draft order; check `<= 24.995` (hub), `<= 19.995` (deliver), exact summed unrounded cargo weight `<= max_payload + 1e-6`, finite `[0, 1000]` coords, unique `drone_id`, `debug_label <= 32` chars.
+  - Only insert unloaded `order_ids` into `virtual_available[hub_id]` *after* `D_earlier`'s `UNLOAD` passes `SafetyShield` AND `PreValidator`!
+- **Top-Level Fail-Safe:** `decide()` wraps everything in `try: ... except Exception: return _safe_fallback(state)` guaranteeing a valid plain `list[dict]` on every tick.

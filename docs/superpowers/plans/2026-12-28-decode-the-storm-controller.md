@@ -1,336 +1,261 @@
-# Decode the Storm Controller Implementation Plan
+# Decode the Storm Controller Implementation Plan (v2 — Hardened)
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` (recommended) or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build a deterministic, sandbox-compliant, zero-crash single-file `SkyFleetController` (`<team_code>.py`, built in `bot.py` and exported cleanly) that maximizes the Final Round composite (`60%` 7 unseen private maps + `10%` 4 public maps under `0.70*Avg + 0.30*Min`, plus legible Viewer v2 replays for the `30%` explanatory video).
+**Goal:** Build a deterministic, sandbox-compliant, zero-crash single-file `SkyFleetController` (`<team_code>.py`, developed in `bot.py` and exported cleanly) maximizing the Final Round composite (`60%` 7 unseen private maps + `10%` 4 public maps under `0.70*Avg + 0.30*Min`, plus legible Viewer v2 replays for the `30%` explanatory video).
 
-**Architecture:** Scoped Deterministic Architecture B structured as six clean internal sections inside one Python 3.9+ file: `TopologyFleetDrafter` (pad-capped, `HEAVY -> RUNNER -> SCOUT` order), `WorldPredictor` (wind forecast + wind-coupled surging storm reflection + NFZ/blackout timelines), `HazardRouter` (wind-compensated `19.2u/24.2u` perimeter aiming + tangent NFZ/storm detours), `CandidateGenerator` (1–2 stop perishable-first bundles, recon sweeps, stateless monotone relays), `Regret2Dispatcher` (exact `scoring.py` marginal points per effective drone-tick + pad-aware blackout charging), and `SafetyShield` + `PreValidator` (1-step Point-of-No-Return override + `try/except Exception` fail-safe).
+**Architecture:** Scoped Deterministic Architecture B (v2) inside one Python `3.9+` file with 6 clean modules: `TopologyFleetDrafter` (full-budget spend, `default_fleet` heavy floor, `HEAVY -> RUNNER -> SCOUT` order), `WorldPredictor` (`wind(tau+1)` storms, conditional wall bounces, stateful `first_warn+10` / ramp-down surges), `HazardRouter` (hazard-aware `19.2u/24.2u` rim aiming, edge-clamped inward fallback, guarded crabbing `<= 0.95`, 4-pt offset detours, AABB pre-filter), `CandidateGenerator` (2-stage funnel + per-tick `(hub, class, oid)` memoization, 1–2 stop perishable-first bundles + `O(K)` 3rd-stop append, cargo-loaded pit-stop recharge, multi-hop hub BFS monotone relays with 2-leg objective, smart recon timing), `Regret2Dispatcher` (projected-final efficiency linearization, Bayesian-shrunk `W_tot`, late `recharge_ticks -> 0`, backlog-weighted return hubs, 1-pad `CHARGE` serialization), and `SafetyShield` + Sequential `PreValidator` (post-deliver payload subtraction, `24.995/19.995` rounding defense, exact unrounded weight sum, storm/NFZ-verified end-of-horizon hover survival, `D01..D14` sequential `virtual_available` handoff, `try/except Exception` fail-safe).
 
-**Tech Stack:** Python `3.9+` (`from __future__ import annotations`), stdlib (`math`, `heapq`, `collections`, `itertools`, `dataclasses`, `typing`, `random`), `skyfleet.helpers` (allowed), `pytest` (local tests only — never imported in the controller).
+**Tech Stack:** Python `3.9+` (`from __future__ import annotations`), stdlib (`math`, `heapq`, `collections`, `itertools`, `random`, `typing`), `skyfleet.helpers` (allowed), `pytest` (local tests only — collapsed to 2 lean files to save ~60 min for tuning & 30% video).
 
 **Spec:** `analysis/ARCHITECTURE.md` (supported by `analysis/REQUIREMENTS.md` and `analysis/EDGE_CASES.md`).
 
 ## Global Constraints
 
 - Single UTF-8 `.py` controller file defining `class SkyFleetController` (`select_fleet`, `__init__`, `decide`); NEVER modify `skyfleet/`, `scenarios/`, or `run.py`.
-- `select_fleet(self, config)` MUST be pure/stateless and return `None` or a plain `list[dict]` (`1 <= len <= max_fleet_size`, `sum(cost) <= fleet_budget`); `decide(self, state)` MUST return a plain `list[dict]` (never `tuple`).
-- Allowed imports ONLY: `__future__`, `math`, `heapq`, `collections`, `itertools`, `statistics`, `random`, `dataclasses`, `typing`, `functools`, `bisect`, `copy`, `enum`, `json`, safe `numpy`, and `from skyfleet.helpers import ...` (NO `import time`, `os`, `sys`, or bare `import skyfleet.helpers`).
-- Blocked names on `ast.Load` (never use even as local variables): `open`, `eval`, `exec`, `compile`, `__import__`, `breakpoint`, `globals`, `locals`, `memoryview`, `setattr`, `delattr`, `SystemExit`, `KeyboardInterrupt`, `BaseException`.
-- Hard runtime limits per scenario: `init + select_fleet <= 5,000 ms` CPU; total `decide()` (240 ticks) `<= 30,000 ms` CPU; single tick `<= 2,000 ms` wall clock. Target `< 8,000 ms` total CPU and `< 150 ms` max tick via deterministic pruning caps (`TOP_K = 12`, `MAX_PAIRS = 24`, `MAX_ROLLOUTS = 240`).
-- 100% deterministic frame-by-frame and event-log parity verified by `py run.py --bot <file>.py --check --all`.
+- `select_fleet(self, config)` MUST be stateless and return `None` or a plain `list[dict]`; `decide(self, state)` MUST return a plain `list[dict]` (never `tuple`). Keep `__init__ < 15 ms` (runs twice on custom draft under `5,000 ms` init CPU cap, `run.py:160-207`).
+- Allowed imports ONLY: `__future__`, `math`, `heapq`, `collections`, `itertools`, `statistics`, `random`, `dataclasses`, `typing`, `functools`, `bisect`, `copy`, `enum`, `json`, safe `numpy`, `from skyfleet.helpers import ...` (NO `import time`, `os`, `sys`, or bare `import skyfleet.helpers`).
+- Blocked names on `ast.Load` (never use even as loop/local variables): `open`, `eval`, `exec`, `compile`, `__import__`, `breakpoint`, `globals`, `locals`, `memoryview`, `setattr`, `delattr`, `SystemExit`, `KeyboardInterrupt`, `BaseException`.
+- Hard runtime limits: `load + draft + 2x init <= 5,000 ms` CPU; total `decide()` `<= 30,000 ms` CPU; single tick `<= 2,000 ms` wall. Target `< 8,000 ms` total CPU & `< 150 ms` max wall on 205-order maps using 2-stage funnel + memoization + `__slots__`/tuples.
+- Cross-process `PYTHONHASHSEED` determinism: always `sorted(...)` over sets + explicit `(order_id, drone_id, hub_id)` tie-breakers; verified by `py run.py --bot <file>.py --check --all`.
 - Every emitted action carries a concise causal `"debug_label"` (`<= 32` chars).
 
-## Review Focus
+## Review Focus (Pinned Directly in `tests/test_invariants.py`)
 
-Five subtle failure modes implied by the spec and engine that must be explicitly pinned by automated tests:
+Six high-risk failure modes verified against `skyfleet/engine.py` & `scoring.py`, each pinned by an explicit invariant test:
 
-1. **Observation battery rounding vs `1e-6` crash cliff (`EC-01`):** `state["drones"][i]["battery"]` is rounded to 3 decimals, so true engine battery can be `0.0005` lower than observed; landing at a hub with `battery < drain - 1e-6` crashes permanently. -> Pinned in **Task 3** (`test_safety_shield_rounding_cliff`).
-2. **Wind-compensated aim clamping at map corners `[0, 1000]` (`EC-05`):** Subtracting `0.35 * wind` near `x = 0` or `x = 1000` produces out-of-bounds coordinates (`+1 invalid_actions`) unless clamped and re-checked. -> Pinned in **Task 2** (`test_perimeter_aim_clamps_under_corner_gale`).
-3. **Mid-flight order expiration silent removal (`EC-13`):** Past `expire_tick`, `engine.py` deletes orders from `drone["cargo"]` on step 5; stale controller cargo references emit invalid `DELIVER`/`UNLOAD`. -> Pinned in **Task 3** (`test_prevalidator_drops_expired_cargo_refs`).
-4. **All hubs simultaneously in `"OUTAGE"` (`EC-12`):** Requiring `power_status != "OUTAGE"` for return hubs yields `[]` and crashes drones instead of docking at `0.0` drain to ride out the blackout. -> Pinned in **Task 3** (`test_safety_shield_docks_at_outage_hub_when_all_out`).
-5. **Blind tick-0 budget/size extremes (`EC-21`, `EC-22`):** Tight unseen budgets (`fleet_budget = 340` or `550`), `max_fleet_size = 4`, or single-hub maps must never trigger `DRAFT_INVALID` (`0.0` score) or zero-division errors. -> Pinned in **Task 4** (`test_drafter_extreme_budgets_and_single_hub`).
+1. **3-decimal rounding on `x, y, battery, payload_weight` (`EC-01`, `engine.py:693-695,864`):** Radial error up to `0.000707 u` breaks `1e-4` margins; `PreValidator` must enforce `<= 24.995` / `<= 19.995` and sum exact unrounded `order["weight"]` over `drone["cargo"]`. -> Pinned in **Task 3**.
+2. **Edge-clamped wind aim & `HEAVY` storm+NFZ crabbing stall (`EC-04/05`, `engine.py:783-798`):** Clamping `Q - W` at `x = 0/1000` can overshoot the delivery rim, and `|W_perp| >= eff_speed` (`6.05 < 7.45`) causes `math.sqrt(negative)`. -> Pinned in **Task 2**.
+3. **Storm `wind(tau+1)` offset, conditional bounce signs & 10-tick surge delay (`EC-07`, `engine.py:441-505,1042-1043`):** Premature surge ramping or wrong bounce signs break rollout parity. -> Pinned in **Task 2**.
+4. **Post-`DELIVER` payload drop + exact-zero airborne `DELIVER` crash (`EC-03`, `engine.py:944-962,1075-1080`):** Aborting loaded on `12 kg HEAVY` burns `+13` MORE battery than delivering; `battery == 0.30` airborne delivers then crashes at `0.0`. -> Pinned in **Task 3**.
+5. **Early-game `coverage_factor` & running `(U_t, B_t)` distortion (`EC-18`, `scoring.py:114-142`):** Finite-differencing running `(U_t, B_t, D_t)` gives junk `STANDARD` orders a `+2.05 pt` phantom bonus that beats `4x CRITICAL` at ticks `0..60`. -> Pinned in **Task 7**.
+6. **Low-budget `230..339`, low-pad budget waste, `0`-pad hubs, `100%` heavy private maps & 1-pad ping-pong (`EC-11/21`, `engine.py:1027`):** Must spend full budget on low-pad maps via big batteries, blend `default_fleet` heavy floor, guard `0` pads, and serialize `CHARGE <= charge_pads`. -> Pinned in **Tasks 4 & 7**.
 
 ---
 
-## File Map (Clean Separation: Single Deliverable + Local Test Suite)
+## Lean 2-File Test Layout (Saves ~60 min vs 9 Test Files)
 
-- **Modify (Deliverable):** `bot.py` (at freeze, copy/verify as `<team_code>.py` — single self-contained file containing all 6 internal classes/sections + `SkyFleetController`)
+- **Modify (Deliverable):** `bot.py` (exported & frozen as `<team_code>.py` at H3.5)
 - **Create (Local Tests Only — never submitted):**
-  - `tests/synthetic_maps.py` — Deterministic generator for 7 unseen private-style stress scenarios (`syn_01_tight_budget`, `syn_02_heavy_cargo`, `syn_03_rotating_blackout`, `syn_04_multi_recon`, `syn_05_archipelago_relay`, `syn_06_205_order_storm`, `syn_07_single_hub_gale`)
-  - `tests/test_eval_harness.py` — Full 4-public + 7-synthetic composite evaluator, timing guard, and renamed-hub invariance check
-  - `tests/test_sandbox.py` — AST security (`validate_bot_source`), restricted-builtins load, and determinism check
-  - `tests/test_physics_router.py` — Exact `WorldPredictor` & `HazardRouter` parity vs `SimulationEngine.step`
-  - `tests/test_safety_shield.py` — `SafetyShield` PNR & `PreValidator` zero-crash / zero-invalid tests
-  - `tests/test_drafter.py` — `TopologyFleetDrafter` budget, pad-cap, statelessness, and `HEAVY -> RUNNER -> SCOUT` order tests
-  - `tests/test_bundler.py` — 1–2 stop bundle generation, perishable-first ordering, and recon sweep tests
-  - `tests/test_relay.py` — Stateless monotone relay gating, anti-cycle, and 0-tick `UNLOAD -> LOAD` handoff tests
-  - `tests/test_dispatcher.py` — Regret-2 heavy-class protection, on-time SLA cliff, blackout pre-charge, and exception fallback tests
+  - `tests/eval_suite.py` — Deterministic generator for 7 synthetic unseen private-style maps (`syn_01_tight_budget`, `syn_02_heavy_cargo`, `syn_03_rotating_blackout`, `syn_04_multi_recon`, `syn_05_archipelago_relay`, `syn_06_205_order_storm`, `syn_07_single_hub_gale`), 1-command 11-map composite/timing/AST/cross-process-determinism/renamed-hub benchmark runner.
+  - `tests/test_invariants.py` — Focused unit & engine-parity tests pinning all 6 Review Focus failure modes + pit-stop recharge, multi-hop BFS relay, sequential `D01..D14` handoff, end-of-horizon hover survival, Regret-2 heavy protection, and exception fallback.
 
 ---
 
-### Task 1: Synthetic 7-Private-Map Generator & Eval Harness
+### Task 1: Lean 7-Map Synthetic Suite & 11-Map Eval Harness
 
 **Files:**
-- Create: `tests/synthetic_maps.py`
-- Create: `tests/test_eval_harness.py`
-- Create: `tests/test_sandbox.py`
+- Create: `tests/eval_suite.py`
+- Create: `tests/test_invariants.py` (scaffold with AST security test)
 
 **Interfaces:**
-- Produces in `tests/synthetic_maps.py`:
-  - `build_synthetic_suite() -> list[dict[str, Any]]` (returns 7 valid `SimulationEngine`-compatible scenario dicts covering tight `550 cr` budget, `>7.5kg` heavy-dominant orders, 4-pad rotating multi-hub blackouts, 3-zone multi-recon, `archipelago` 3-island relay chain, 205-order dual-surging-storm peak CPU stress, and 1-hub extreme gale)
-  - `evaluate_controller_on_scenarios(bot_path: Path, scenarios: list[dict[str, Any]]) -> dict[str, Any]` (returns per-map score, `avg`, `min`, `final = 0.7*Avg + 0.3*Min`, `max_tick_ms`, `total_cpu_ms`, `crashes`, `nfz_violations`, `invalid_actions`)
+- Produces in `tests/eval_suite.py`:
+  - `build_synthetic_suite() -> list[dict[str, Any]]` (7 valid `SimulationEngine` maps: `syn_01_tight_budget` [`550` cr], `syn_02_heavy_cargo` [55% `>7.5kg`], `syn_03_rotating_blackout` [4 pads, 3 sequential blackouts], `syn_04_multi_recon` [3 recon zones], `syn_05_archipelago_relay` [biome `archipelago`, 3 islands `(130,500),(500,500),(870,500)` requiring multi-hop relays], `syn_06_205_order_storm` [205 orders, 2 surging storms, 22 u/t gale], `syn_07_single_hub_gale` [1 hub + full outage])
+  - `evaluate_bot(bot_path: Path) -> dict[str, Any]` (runs all 4 public + 7 synthetic maps, AST `validate_bot_source`, cross-process `PYTHONHASHSEED` determinism check, renamed-hub invariance check, and prints `Public_Final`, `Synth_Final`, `Combined = 0.7*Synth + 0.3*Pub`, crashes, NFZ hits, invalid actions, `max_tick_ms`, `max_total_cpu_ms`)
 
-- [ ] **Step 1: Write failing test for synthetic suite validity & sandbox checker**
-  In `tests/test_sandbox.py`, write `test_ast_security_clean()` calling `skyfleet.security.validate_bot_source(Path("bot.py").read_text("utf-8"))` and asserting `(ok, errs) == (True, [])`.
-  In `tests/test_eval_harness.py`, write `test_synthetic_suite_loads_in_engine()` asserting `len(build_synthetic_suite()) == 7`, every scenario runs 240 ticks cleanly in `SimulationEngine`, and includes a 205-order map (`syn_06_205_order_storm`), a `550`-credit map (`syn_01_tight_budget`), an `archipelago` relay map (`syn_05_archipelago_relay`), and a 1-hub map (`syn_07_single_hub_gale`).
+- [ ] **Step 1: Write `tests/eval_suite.py` and baseline AST test in `tests/test_invariants.py`**
+  Include `test_ast_security_and_synthetic_validity()` asserting `validate_bot_source(bot.py)` passes and all 7 synthetic maps run 240 ticks cleanly in `SimulationEngine`.
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_eval_harness.py tests/test_sandbox.py -v`
-  Expected: `test_eval_harness.py` FAILS with `ModuleNotFoundError: No module named 'tests.synthetic_maps'`.
+- [ ] **Step 2: Run pytest & record exact 11-map starter baseline**
+  Run: `py -m pytest tests/eval_suite.py tests/test_invariants.py -v -s`
+  Expected: PASS; records starter `bot.py` baseline on both 4 public (`151.51`) and 7 synthetic maps.
 
-- [ ] **Step 3: Implement `build_synthetic_suite()` and `evaluate_controller_on_scenarios()` in `tests/synthetic_maps.py`**
-  Use fixed `random.Random(seed)` per scenario so all 7 synthetic maps are 100% reproducible. Match exact JSON schema of `scenarios/pub_01_valley_ops.json` (`id`, `name`, `biome`, `seed`, `max_ticks`, `fleet_budget`, `max_fleet_size`, `default_fleet`, `hubs`, `storms`, `wind_schedule`, `no_fly_zones`, `hub_blackouts`, `recon_zones`, `orders`, `hidden_orders`). Ensure `syn_05_archipelago_relay` places 3 island hubs (`(130, 500)`, `(500, 500)`, `(870, 500)`) with cross-archipelago orders requiring `H1 -> H2 -> drop` relays.
-
-- [ ] **Step 4: Run tests to verify GREEN and record baseline synthetic score**
-  Run: `py -m pytest tests/test_eval_harness.py tests/test_sandbox.py -v -s`
-  Expected: PASS; prints baseline starter `bot.py` scores across all 4 public + 7 synthetic maps.
-
-- [ ] **Step 5: Commit**
-  `git add tests/synthetic_maps.py tests/test_eval_harness.py tests/test_sandbox.py && git commit -m "test: add synthetic 7-private-map suite and sandbox eval harness"`
+- [ ] **Step 3: Commit**
+  `git add tests/eval_suite.py tests/test_invariants.py && git commit -m "test: add lean 7-map synthetic suite and 11-map eval harness"`
 
 ---
 
-### Task 2: `WorldPredictor` & Exact Forward `HazardRouter` (Wind-Compensated Perimeter Aiming + Tangent Detours)
+### Task 2: `WorldPredictor` & Hazard-Aware `HazardRouter`
 
 **Files:**
-- Modify: `bot.py` (add `WorldPredictor` and `HazardRouter` internal classes)
-- Test: `tests/test_physics_router.py`
+- Modify: `bot.py` (add `WorldPredictor` and `HazardRouter`)
+- Modify: `tests/test_invariants.py` (add 4 physics/router invariant tests)
 
 **Interfaces:**
 - Consumes: `skyfleet.helpers` (`DRONE_SPECS`, `WIND_DRIFT_FACTOR`, `STORM_WIND_COUPLING`, `STORM_SPEED_MULT`, `STORM_BATTERY_MULT`, `NFZ_SPEED_MULT`, `NFZ_EXTRA_DRAIN`, `DIST_DRAIN_COEFF`, `WEIGHT_DRAIN_COEFF`, `HUB_DOCK_RADIUS`, `DELIVERY_RADIUS`, `distance`, `segment_intersects_circle`, `in_storm`, `intersects_storm`, `in_nfz`, `intersects_nfz`)
 - Produces in `bot.py`:
-  - `class WorldPredictor`:
-    - `__init__(self, state: dict, horizon: int = 55) -> None`
-    - `wind_at(self, tau: int) -> tuple[float, float]`
-    - `storms_at(self, tau: int) -> list[dict]`
-    - `active_nfzs_at(self, tau: int) -> list[dict]`
-    - `hub_outage_at(self, hub_id: str, tau: int) -> bool`
+  - `class WorldPredictor`: `__slots__`, `__init__(self, state: dict, storm_warn_ticks: dict[str, int], storm_prev_radius: dict[str, float], horizon: int = 55) -> None`, `wind_at(tau: int) -> tuple[float, float]`, `storms_at(tau: int) -> tuple[tuple[float, float, float], ...]` (`(x, y, r)` tuples for speed), `active_nfzs_at(tau: int) -> tuple[tuple[float, float, float], ...]`, `hub_outage_at(hub_id: str, tau: int) -> bool`
   - `class HazardRouter`:
-    - `aim_perimeter_point(sx: float, sy: float, tx: float, ty: float, stop_radius: float, next_xy: tuple[float, float] | None = None) -> tuple[float, float]`
-    - `wind_compensated_cmd(sx: float, sy: float, qx: float, qy: float, eff_speed: float, wx: float, wy: float) -> tuple[float, float, float, float]` (returns `(cmd_x, cmd_y, next_x, next_y)` with `cmd_x, cmd_y` strictly clamped to `[0.0, 1000.0]`)
-    - `step_physics(sx: float, sy: float, cmd_x: float, cmd_y: float, drone_class: str, payload_w: float, wx: float, wy: float, storms: list[dict], active_nfzs: list[dict]) -> tuple[float, float, float, int]` (returns `(nx, ny, drain, nfz_hit)`)
-    - `plan_leg(predictor: WorldPredictor, start_tick: int, sx: float, sy: float, tx: float, ty: float, stop_radius: float, drone_class: str, payload_w: float, max_steps: int = 50, next_xy: tuple[float, float] | None = None) -> dict` (returns `{"ok": bool, "ticks": int, "battery": float, "nfz_hits": int, "end_x": float, "end_y": float, "first_cmd": tuple[float, float] | None, "swept_recons": tuple[str, ...]}`)
+    - `aim_rim_point(sx, sy, tx, ty, stop_radius, storms, active_nfzs, next_xy=None) -> tuple[float, float]` (picks `19.2u` / `24.2u` rim point avoiding storms & active NFZs)
+    - `wind_compensated_cmd(sx, sy, tx, ty, qx, qy, stop_radius, eff_speed, wx, wy) -> tuple[float, float, float, float]` (clamped `[0, 1000]`, post-clamp arrival check with inward center fallback, guarded crabbing `clamp(W_perp/eff_speed, -0.95, 0.95)`)
+    - `step_physics(sx, sy, cmd_x, cmd_y, drone_class, payload_w, wx, wy, storms, active_nfzs) -> tuple[float, float, float, int]`
+    - `plan_leg(predictor, start_tick, sx, sy, tx, ty, stop_radius, drone_class, payload_w, max_steps=50, next_xy=None, recon_zones=()) -> tuple` (direct + 4 perpendicular/diagonal `R + 12` detour candidates with AABB fast-reject)
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_physics_router.py`**
-  - `test_rollout_matches_engine`: Run `WorldPredictor` + `HazardRouter.step_physics` for 15 ticks on `pub_02_gale_corridor` (including wind shift and surging storm wall bounce) and assert predicted `(x, y)` matches `SimulationEngine` within `1e-2` and predicted `drain` matches within `1e-2`.
-  - `test_perimeter_aim_clamps_under_corner_gale` (**Review Focus #2**): Target at `(2.0, 998.0)` with wind `(-20.0, 20.0)`; assert `0.0 <= cmd_x <= 1000.0`, `0.0 <= cmd_y <= 1000.0`, and `math.isfinite`.
-  - `test_perimeter_docking_saves_distance`: Verify `wind_compensated_cmd` lands within `19.2` u of delivery target and `24.2` u of hub on the arrival step under `wind = (18.0, -12.0)`.
-  - `test_nfz_warning_detour_zero_hits`: Place a `WARNING` NFZ activating in 4 ticks directly between `(200, 500)` and `(800, 500)`; assert `plan_leg` returns `nfz_hits == 0` via tangent bypass waypoint.
+- [ ] **Step 1: Add failing tests to `tests/test_invariants.py`**
+  - `test_world_predictor_engine_parity_surge_and_bounce`: 15-tick parity on `pub_02_gale_corridor` (wind shift + `wind(tau+1)` storm drift + 10-tick warning delay + wall bounce) matching `SimulationEngine` within `1e-2`.
+  - `test_perimeter_aim_edge_clamp_inward_fallback`: Target near `(2.0, 500.0)` under `wind = (+20.0, 0.0)`; assert `0 <= cmd_x <= 1000` AND resulting `dist(nx, ny, target) <= 20.0`!
+  - `test_crabbing_guard_heavy_in_storm_nfz`: `HEAVY` starting inside storm + active NFZ (`eff_speed = 6.05`) under `wind = (0, 21.27)` (`|W| = 7.45`); assert no `ValueError` and finite clamped `[0, 1000]` command.
+  - `test_hazard_aware_rim_recovers_nfz_border_and_storm_hub` & `test_nfz_warning_detour_zero_hits`: Order `10u` inside an NFZ rim is reached with `0` NFZ hits; storm-clipped hub docks on storm-free rim; `WARNING` NFZ activating in 4 ticks is bypassed with `0` NFZ hits.
 
 - [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_physics_router.py -v`
-  Expected: FAIL (`ImportError: cannot import name 'WorldPredictor'`).
+  Run: `py -m pytest tests/test_invariants.py -v`
 
-- [ ] **Step 3: Implement `WorldPredictor` and `HazardRouter` in `bot.py`**
-  Mirror `skyfleet/engine.py:425-475` storm drift & wall bounce (`nx < 0` -> `-nx, vx = -vx`) and conservative 5-tick surge radius ramp; mirror `skyfleet/engine.py:697-760` exact move drain formula; generate left/right tangent bypass waypoints at `R + 10.0` (clamped to `[10.0, 990.0]`) whenever direct leg hits an active/imminent NFZ or storm, preferring zero-NFZ legs first and minimum `(ticks, battery)` second.
+- [ ] **Step 3: Implement `WorldPredictor` & `HazardRouter` in `bot.py` and verify GREEN**
+  Run: `py -m pytest tests/test_invariants.py -v` and `py run.py --check --all`
 
-- [ ] **Step 4: Run tests and AST check to verify GREEN**
-  Run: `py -m pytest tests/test_physics_router.py tests/test_sandbox.py -v`
-  Expected: All PASS.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_physics_router.py && git commit -m "feat: add WorldPredictor and wind-compensated HazardRouter"`
+- [ ] **Step 4: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: add engine-parity WorldPredictor and hazard-aware HazardRouter"`
 
 ---
 
-### Task 3: `SafetyShield` (1-Step PNR Override) & Zero-Invalid `PreValidator`
+### Task 3: `SafetyShield` (Post-Deliver Weight + End-Game Hover) & Sequential `PreValidator`
 
 **Files:**
 - Modify: `bot.py` (add `SafetyShield` and `prevalidate_actions`)
-- Test: `tests/test_safety_shield.py`
+- Modify: `tests/test_invariants.py` (add 5 safety/prevalidator invariant tests)
 
 **Interfaces:**
 - Consumes: `WorldPredictor`, `HazardRouter`
 - Produces in `bot.py`:
+  - `exact_cargo_weight(drone: dict, order_map: dict[str, dict]) -> float`
   - `class SafetyShield`:
-    - `best_recovery_hub(predictor: WorldPredictor, start_tick: int, sx: float, sy: float, drone_class: str, payload_w: float, hubs: list[dict], prefer_powered: bool = True) -> dict | None`
-    - `enforce(predictor: WorldPredictor, state: dict, drone: dict, proposed_action: dict) -> dict` (simulates proposed 1-tick action, verifies `d_next` at `tick + 1` still reaches a hub with `battery >= 2.5 + 0.01` rounding slack; otherwise returns emergency `rtb_shield` `MOVE` or docked `IDLE`)
-  - `prevalidate_actions(actions: list[dict], state: dict, draft_index: dict[str, int]) -> list[dict]` (enforces `type(actions) is list`, unique `drone_id`, finite `[0, 1000]` `MOVE`, `<= 25.0 - 1e-4` hub actions, `<= 20.0 - 1e-4` `DELIVER`, live cargo/order availability including same-tick `UNLOAD -> LOAD` only when `idx_unloader < idx_loader`, and `debug_label <= 32` chars)
+    - `can_hover_survive(predictor, start_tick, max_ticks, x, y, battery, active_nfz_escape=True) -> bool` (full rollout across `start_tick .. max_ticks - 1`, `0` NFZ hits, `final_bat > 1.5`)
+    - `enforce(predictor, state, drone, proposed_action, order_map, hub_map) -> dict` (fast-path skip when `battery > 1.8 * straight_rtb + 25` & clean straight RTB; post-`DELIVER` RTB uses `exact_cargo_weight - order["weight"]`; hub-radius `<= 24.995` `DELIVER` uses `0.0` drain; airborne `DELIVER` requires strictly `battery > deliver_drain + 0.01`; late-game hover survival when `tick >= max_ticks - 25`; outage-hub fallback when all hubs are out)
+  - `prevalidate_actions(actions_by_drone: dict[str, dict], state: dict, ordered_drones: list[dict]) -> list[dict]` (iterates strictly in draft order `D01..D14`; enforces `<= 24.995` hub / `<= 19.995` deliver / exact cargo weight; only adds unloaded `oid` to `virtual_available[hub_id]` AFTER `D_earlier`'s `UNLOAD` passes!)
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_safety_shield.py`**
-  - `test_safety_shield_rounding_cliff` (**Review Focus #1**): Drone has observed `battery = drain_to_hub + 0.0004`; assert `SafetyShield.enforce` overrides outward `MOVE` to immediate `rtb_shield`.
-  - `test_safety_shield_docks_at_outage_hub_when_all_out` (**Review Focus #4**): All hubs have `power_status == "OUTAGE"`; drone low on battery must return `MOVE` to nearest hub (or docked `IDLE` with `0` drain), never crash.
-  - `test_prevalidator_drops_expired_cargo_refs` (**Review Focus #3**): Proposed `DELIVER` references an order no longer in `drone["cargo"]` or `state["orders"]`; assert `prevalidate_actions` converts it safely to `IDLE` (`0` invalid actions).
-  - `test_plain_list_unique_drones` & `test_debug_labels_present_and_le32`: Verify deduplication, clamping, and `<= 32` char label sanitization.
+- [ ] **Step 1: Add failing tests to `tests/test_invariants.py`**
+  - `test_prevalidator_rounding_and_exact_weight` (`dist = 19.999` rejected, `19.994` accepted; exact cargo sum catches 3-decimal rounding overflow; `debug_label <= 32` chars).
+  - `test_safety_shield_post_deliver_weight_and_exact_zero` (`12 kg HEAVY` allowed to `DELIVER` when empty RTB survives even though loaded RTB would crash; airborne `battery == 0.30` blocked from exact-zero crash).
+  - `test_end_of_horizon_hover_survival_and_storm_guard` (allows drop at tick `233` when storm-free hover survives to `239` with `> 1.5` bat; rejects hover if storm/NFZ crosses hover point).
+  - `test_all_hubs_outage_docks_safely` & `test_prevalidator_drops_expired_cargo_refs`.
+  - `test_same_tick_handoff_sequential_prevalidator` (if `D01_H` `UNLOAD` fails validation, `D08_S` `LOAD` on that order is safely converted so `invalid_actions == 0`; when `D01_H` `UNLOAD` passes, `D08_S` `LOAD` passes in 0 ticks).
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_safety_shield.py -v`
-  Expected: FAIL (`ImportError`).
+- [ ] **Step 2: Run RED -> Implement in `bot.py` -> Run GREEN**
+  Run: `py -m pytest tests/test_invariants.py -v` and `py run.py --check --all`
 
-- [ ] **Step 3: Implement `SafetyShield` and `prevalidate_actions` in `bot.py`**
-  Ensure airborne `DELIVER` checks `battery >= deliver_drain + rtb_drain + 2.5` BEFORE emitting `DELIVER` (preventing kamikaze crash `EC-03`). Ensure `SafetyShield` prefers NFZ-free powered recovery hubs, falling back to NFZ-free outage hubs, and only permits an NFZ crossing if ALL NFZ-free hubs would cause a `-20%` crash.
-
-- [ ] **Step 4: Run tests to verify GREEN**
-  Run: `py -m pytest tests/test_safety_shield.py tests/test_sandbox.py -v`
-  Expected: All PASS.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_safety_shield.py && git commit -m "feat: add SafetyShield PNR override and zero-invalid PreValidator"`
+- [ ] **Step 3: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: add SafetyShield (post-deliver RTB, end-game hover) and sequential PreValidator"`
 
 ---
 
-### Task 4: Topology- & Pad-Aware Tick-0 Fleet Drafter (`HEAVY -> RUNNER -> SCOUT`)
+### Task 4: Full-Budget Hedged `TopologyFleetDrafter` (`HEAVY -> RUNNER -> SCOUT`)
 
 **Files:**
-- Modify: `bot.py` (`TopologyFleetDrafter` wired into `SkyFleetController.select_fleet`)
-- Test: `tests/test_drafter.py`
+- Modify: `bot.py` (`draft_fleet` wired into `SkyFleetController.select_fleet`)
+- Modify: `tests/test_invariants.py` (add drafter tests)
 
 **Interfaces:**
 - Consumes: `DRONE_SPECS`, `distance`
-- Produces in `bot.py`:
-  - `draft_fleet(config: dict) -> list[dict] | None` (pure stateless helper called by `SkyFleetController.select_fleet`)
+- Produces in `bot.py`: `draft_fleet(config: dict) -> list[dict] | None`
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_drafter.py`**
-  - `test_drafter_extreme_budgets_and_single_hub` (**Review Focus #5**): Parametrize `fleet_budget in [80, 150, 340, 550, 750, 1000, 1100, 1600]`, `max_fleet_size in [1, 4, 14]`, and `1..5` hubs; verify `validate_fleet_draft()` returns `errors == []` on every case, `type(draft) is list`, and `budget >= 340` & `max_fleet_size >= 3` includes at least `1 HEAVY`, `1 RUNNER`, `1 SCOUT`.
-  - `test_draft_order_heavy_runner_scout`: Assert every drafted fleet satisfies `order_rank(draft[i]) <= order_rank(draft[i+1])` where `HEAVY=0, RUNNER=1, SCOUT=2`.
-  - `test_pad_cap_limits_fleet_on_low_pad_map`: On `pub_03_cold_chain_surge` (`2+2+1 = 5` pads, `1000` budget), assert `len(draft) <= 9` and total spent `>= 940`.
-  - `test_select_fleet_stateless`: Verify calling `select_fleet` sets no instance attributes required by `__init__`/`decide`.
+- [ ] **Step 1: Add failing tests to `tests/test_invariants.py`**
+  - `test_drafter_extreme_budgets_low_pads_and_heavy_default`: Parametrize budgets `[80, 150, 230, 300, 340, 550, 1000, 1100, 1600]`, `max_fleet_size in [1, 4, 14]`, `charge_pads = [0, 1]` and `[1]`, and `default_fleet` with `4 HEAVY`:
+    - Assert `validate_fleet_draft()` passes with `errors == []` and `type(draft) is list`.
+    - Assert `budget >= 230` (`max_size >= 2`) includes `>= 1 HEAVY` and `>= 1 SCOUT`.
+    - Assert on `1-pad` `1000`-budget map, unspent budget `< 80` (full free-battery budget spent using big-battery `HEAVY`/`RUNNER`!).
+    - Assert `count(HEAVY) >= default_heavy` when affordable.
+    - Assert strict `HEAVY -> RUNNER -> SCOUT` draft order and stateless `select_fleet` (`__init__ < 15 ms`).
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_drafter.py -v`
-  Expected: FAIL.
+- [ ] **Step 2: Run RED -> Implement `draft_fleet` in `bot.py` -> Run GREEN**
+  Run: `py -m pytest tests/test_invariants.py -v` and `py run.py --check --all`
 
-- [ ] **Step 3: Implement `draft_fleet(config)` and connect `SkyFleetController.select_fleet`**
-  Compute `P_total`, `P_surviving`, `10x10` Voronoi `D_90`, and hub MST gap `D_mst`. Cap drone count near `min(max_fleet_size, max(3, int(round(1.75 * P_total))))`, hedge `>= 1` of each class when affordable, fill & upgrade remaining credits to spend `>= 96%` of budget, sort strictly `HEAVY -> RUNNER -> SCOUT`, assign `home_hub` proportional to `charge_pads` (placing a `SCOUT` closest to any `initial_recon_zones`), and wrap in `try/except Exception: return None`.
-
-- [ ] **Step 4: Run tests to verify GREEN**
-  Run: `py -m pytest tests/test_drafter.py tests/test_sandbox.py -v`
-  Expected: All PASS.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_drafter.py && git commit -m "feat: add pad-capped topology-aware HEAVY->RUNNER->SCOUT fleet drafter"`
+- [ ] **Step 3: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: add full-budget default-hedged HEAVY->RUNNER->SCOUT fleet drafter"`
 
 ---
 
-### Task 5: 1–2 Stop Candidate Bundler, Perishable Sequencer & Recon Sweeper
+### Task 5: 2-Stage Funnel `CandidateGenerator` (1–2 Stop + `O(K)` 3rd-Stop, Perishable-First, Smart Recon)
 
 **Files:**
-- Modify: `bot.py` (add `CandidateGenerator`)
-- Test: `tests/test_bundler.py`
+- Modify: `bot.py` (add `CandidateGenerator` with per-tick `(hub_id, drone_class, target_key)` leg memoization)
+- Modify: `tests/test_invariants.py` (add bundler & recon tests)
 
 **Interfaces:**
 - Consumes: `WorldPredictor`, `HazardRouter`
 - Produces in `bot.py`:
   - `class CandidateGenerator`:
-    - `generate_hub_bundles(hub: dict, orders: list[dict], max_payload: float, tick: int, max_ticks: int) -> list[tuple[dict, ...]]` (deterministic top `TOP_K = 12` 1-stop + up to `MAX_PAIRS = 24` co-directional 2-stop pairs `dist <= 240` or angle `< 45 deg`, with perishables sequenced first!)
-    - `generate_recon_tasks(state: dict, initial_recons: list[dict]) -> list[dict]` (virtual `SCAN` tasks for active or `active_tick - tick <= 4` unscanned recon zones with `max_ticks - tick >= 22`)
+    - `prescore_and_rollout_hub(predictor, state, hub, drone_class, avail_orders, leg_cache) -> list[dict]` (Stage 1 `O(1)` pre-score -> Stage 2 exact memoized rollout on top `6–8` per `(hub_id, drone_class)` + `O(K)` greedy 3rd-stop append for `HEAVY`/`RUNNER`, perishables sequenced first!)
+    - `generate_recon_tasks(predictor, state, initial_recons, drones) -> list[dict]` (smart recon timing: prefer scanning when receiving hub is powered & has `>= 1` capable drone within ~10 ticks; skip when `< 22` ticks remain)
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_bundler.py`**
-  - `test_perishable_sequenced_first`: Given 1 perishable order and 1 non-perishable order at the same hub within `120u`, assert generated 2-stop candidate visits the perishable order FIRST (or ranks perishable-first higher when evaluating exact freshness).
-  - `test_pair_pruning_caps_on_205_orders`: Feed `100` orders at one hub; assert `len(bundles) <= 12 + 24` and execution time `< 2 ms`.
-  - `test_recon_sweep_unlocks_early`: Verify `generate_recon_tasks` emits a `SCAN` task targeting `sensor_radius - 4.0` from `(rz.x, rz.y)` at `active_tick` and suppresses scans when `< 22` ticks remain.
+- [ ] **Step 1: Add failing tests to `tests/test_invariants.py`**
+  - `test_perishable_sequenced_first`: Perishable + non-perishable pair always puts perishable first.
+  - `test_third_stop_append_and_two_stage_speed`: On a 100-order hub, 2-stage funnel + `O(K)` 3rd-stop append generates valid 3-stop `HEAVY` bundle `<= 16 kg` in `< 5 ms` without starving `SCOUT`s.
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_bundler.py -v`
-  Expected: FAIL.
+- [ ] **Step 2: Run RED -> Implement in `bot.py` -> Run GREEN**
+  Run: `py -m pytest tests/test_invariants.py -v`
 
-- [ ] **Step 3: Implement `CandidateGenerator` in `bot.py`**
-  Sort per-hub orders deterministically by `(-priority_weight * base_reward / max(1, slack), order_id)`. Filter out orders whose `expire_tick <= tick + 1` or `weight > max_payload`. For 2-stop pairs `(a, b)`, enforce `a.weight + b.weight <= max_payload + 1e-6`, check `dist(a, b) <= 240.0` or angular cosine `>= 0.70`, and order perishable first (or nearer-deadline first if both perishable).
-
-- [ ] **Step 4: Run tests to verify GREEN**
-  Run: `py -m pytest tests/test_bundler.py tests/test_sandbox.py -v`
-  Expected: All PASS.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_bundler.py && git commit -m "feat: add pruned 1-2 stop bundler, perishable sequencer, and recon planner"`
+- [ ] **Step 3: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: add 2-stage memoized 1-3 stop bundler and smart recon planner"`
 
 ---
 
-### Task 6: Stateless Monotone Relay Generator & 0-Tick Handoff Coordinator
+### Task 6: Mid-Trip Pit-Stop Recharge & Multi-Hop BFS Stateless Monotone Relays
 
 **Files:**
-- Modify: `bot.py` (add `RelayGenerator` & same-tick virtual-availability handoff)
-- Test: `tests/test_relay.py`
+- Modify: `bot.py` (add `compute_hub_reachability`, `generate_pitstop_candidates`, `generate_relay_candidates`)
+- Modify: `tests/test_invariants.py` (add pit-stop & multi-hop BFS relay test)
 
 **Interfaces:**
 - Consumes: `WorldPredictor`, `HazardRouter`
 - Produces in `bot.py`:
-  - `generate_relay_candidates(predictor: WorldPredictor, state: dict, hub: dict, orders: list[dict], drone_class: str, max_payload: float) -> list[dict]` (returns relay leg tasks `{"kind": "RELAY", "from_hub": str, "to_hub": str, "orders": list[dict]}`)
+  - `generate_pitstop_candidates(predictor, state, hub, drone_class, far_orders, leg_cache) -> list[dict]` (cargo-loaded `H_cur -> H_pit -> CHARGE k ticks -> drop -> H_ret`, accounting for exact perishable freshness decay during `k` charge ticks!)
+  - `generate_relay_candidates(predictor, state, hub, drone_class, far_orders, drones, leg_cache) -> list[dict]` (multi-hop BFS hub reachability `<= 8` hubs; monotone `dist_bridge <= 0.62 * dist_cur` & `< dist_cur - 180`; Gate 1 range-impossible OR Gate 1b non-perishable when idle/soon-idle sprinter is at/near powered `H_bridge`; scored via explicit 2-leg `ScoreRate = 0.88 * (dRew + dEff) / (eff_t1 + eff_t2)`)
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_relay.py`**
-  - `test_monotone_gate_prevents_cycles`: On a symmetric triangle of hubs, assert no order can be relayed `H1 -> H2` and then back `H2 -> H1`.
-  - `test_frontier_and_archipelago_relays`: On `pub_04_frontier_relay` and `syn_05_archipelago_relay`, verify range-impossible orders (`dist(H1, drop) > 800`, `dist(H3, drop) < 420`) generate valid `H1 -> H3` relay candidates, while perishable orders are NEVER relayed under optional Gate 2 (only Gate 1 hard range necessity).
-  - `test_same_tick_handoff_zero_invalid`: Run `SimulationEngine.step` with `D01_H` executing `UNLOAD("H3", [oid])` and `D08_S` executing `LOAD("H3", [oid])` on the exact same tick; assert `invalid_actions == 0` and `oid in D08_S["cargo"]`.
+- [ ] **Step 1: Add failing test `test_multihop_bfs_relay_and_pitstop_recharge` to `tests/test_invariants.py`**
+  - Verify `HEAVY` with `12 kg` on `pub_04` generates a valid cargo-loaded pit-stop at `H3` (`CHARGE` while loaded!).
+  - Verify 3-island chain `H1(130,500) -> H2(500,500) -> H3(870,500) -> drop(960,500)` starts `H1 -> H2` via multi-hop BFS with positive 2-leg `ScoreRate`, and zero cycles on symmetric hubs.
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_relay.py -v`
-  Expected: FAIL.
+- [ ] **Step 2: Run RED -> Implement in `bot.py` -> Run GREEN**
+  Run: `py -m pytest tests/test_invariants.py -v`
 
-- [ ] **Step 3: Implement `generate_relay_candidates` and same-tick `virtual_available` tracking in `bot.py`**
-  Enforce strict monotone progress (`dist(H_bridge, drop) <= 0.62 * dist(H_cur, drop)` and `< dist(H_cur, drop) - 180.0`), Gate 1 (single-hop battery infeasible for lightest capable class while 2-leg relay is feasible) or Gate 2 (non-perishable batch of `2..4` orders from backlogged hub `>= 5` waiting into non-outage `H_bridge`), and strictly require `idx(loader) > idx(unloader)` for same-tick handoff.
-
-- [ ] **Step 4: Run tests to verify GREEN**
-  Run: `py -m pytest tests/test_relay.py tests/test_sandbox.py -v`
-  Expected: All PASS.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_relay.py && git commit -m "feat: add stateless monotone relay generator and 0-tick handoff"`
+- [ ] **Step 3: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: add cargo-loaded pit-stop recharge and multi-hop BFS monotone relays"`
 
 ---
 
-### Task 7: `Regret2Dispatcher` (Exact Scoring Marginal Rate, Pad/Blackout Charging & Exception Fallback)
+### Task 7: Projected-Final `Regret2Dispatcher`, Backlog Return Hub, 1-Pad Serialization & Fail-Safe
 
 **Files:**
-- Modify: `bot.py` (wire complete `SkyFleetController.__init__` and `decide` with `Regret2Dispatcher` + `SafetyShield` + `PreValidator` + `try/except Exception` fallback)
-- Test: `tests/test_dispatcher.py`
+- Modify: `bot.py` (wire complete `SkyFleetController.__init__` and `decide`)
+- Modify: `tests/test_invariants.py` (add 4 dispatcher & fail-safe tests)
 
 **Interfaces:**
-- Consumes: `WorldPredictor`, `HazardRouter`, `SafetyShield`, `prevalidate_actions`, `CandidateGenerator`, `generate_relay_candidates`
-- Produces in `bot.py`:
-  - Complete `SkyFleetController` passing all contract, physics, safety, and scoring tests.
+- Consumes: All internal modules from Tasks 2–6
+- Produces in `bot.py`: Complete `SkyFleetController` passing all 11 maps with `0` crashes, `0` NFZ hits, `0` invalid actions.
 
-- [ ] **Step 1: Write failing unit tests in `tests/test_dispatcher.py`**
-  - `test_regret2_protects_heavy_cargo`: With `D01_H` (`16 kg`) and `D02_S` (`4 kg`) at `H1`, and `O1` (`2 kg CRITICAL`, reward `150`) + `O2` (`12 kg CRITICAL`, reward `140`), assert `D01_H` loads `O2` and `D02_S` loads `O1`.
-  - `test_ontime_cliff_prioritization`: Between an on-time `URGENT` order (`t_deliv <= deadline`) and a late grace-window `URGENT` order (`t_deliv > deadline`) at equal distance, assert the on-time order is chosen strictly first.
-  - `test_blackout_warning_precharge`: When `hub["power_status"] == "WARNING"` (`blackout_in == 5`) and docked drone is at `60%` battery, assert drone chooses `CHARGE` (`debug_label="pre_bo_chg"`).
-  - `test_exception_fallback_survives`: Monkeypatch an internal helper to raise `RuntimeError("boom")`; assert `controller.decide(state)` catches `Exception` and returns a valid plain `list[dict]` with `0` invalid actions.
+- [ ] **Step 1: Add failing tests to `tests/test_invariants.py`**
+  - `test_score_rate_critical_beats_standard_tick10`: At tick `10` (`delivered = 2`, `B = 35`), verify `4x CRITICAL` strictly beats close `1x STANDARD` under projected-final linearization + Bayesian `W_tot` (no `coverage_factor` phantom distortion!).
+  - `test_regret2_protects_heavy_cargo`: `D01_H` takes `12 kg CRITICAL`, `D02_S` takes `2 kg CRITICAL`.
+  - `test_one_pad_charge_serialization`: On a 1-pad hub with 2 docked low-battery drones (`30%`, `32%`), assert ONLY 1 emits `CHARGE` and the other emits docked `IDLE` (no ping-pong!).
+  - `test_exception_fallback_survives`: Monkeypatch internal planner to raise `RuntimeError`; assert `decide()` returns valid plain `list[dict]` with `0` invalid actions.
 
-- [ ] **Step 2: Run tests to verify RED**
-  Run: `py -m pytest tests/test_dispatcher.py -v`
-  Expected: FAIL.
+- [ ] **Step 2: Run RED -> Implement full `Regret2Dispatcher` & `SkyFleetController` in `bot.py` -> Run GREEN**
+  - Projected-final `dEff = 175 * 32 * r_hat / ((r_hat + 32)^2 * B_final) * (dU/r_hat - dB)`
+  - Bayesian `W_tot = (60*48000 + t*W_extrap) / (60 + t) + 450 * unscanned_hidden`
+  - Late-game `recharge_ticks -> 0` when `t_return >= max_ticks - 12`
+  - Backlog-weighted recovery hub selection
+  - 1-pad `CHARGE` serialization + blackout `WARNING` pre-charge (`>= 88%`)
+  - Loop-free Regret-2 global matcher + `+8%` transit commitment hysteresis
+  - `SafetyShield` + Sequential `D01..D14` `PreValidator` + `try/except Exception` fallback
+  Run: `py -m pytest tests/test_invariants.py tests/eval_suite.py -v -s` and `py run.py --check --all`
+  Expected: All invariant tests PASS; `py run.py --check --all` PASS; **`0` crashes, `0` NFZ hits, `0` invalid actions** across all 11 maps; `< 8,000 ms` CPU!
 
-- [ ] **Step 3: Implement `Regret2Dispatcher` and wire full `SkyFleetController.decide()` in `bot.py`**
-  - Track running `useful_work`, `battery_used`, `delivered_count`, and online `W_tot` estimate across ticks.
-  - Score every feasible `(drone, task)` rollout via exact `scoring.py` finite-difference `(delta_reward_pts + delta_eff_pts) / max(1.0, flight_ticks + (bat_used / 9.0) * pad_pressure_mult)`, adding `+8%` commitment hysteresis for empty drones mid-transit and deadline-rescue boost (`<= 1.25x`) for expiring on-time `CRITICAL`/`URGENT` orders.
-  - Run loop-free Regret-2 assignment (`best_rate + 0.5 * (best_rate - second_best_rate)`), enforcing `MAX_ROLLOUT_EVALS = 240` deterministic budget.
-  - Run `SafetyShield.enforce` per drone, then `prevalidate_actions`, wrapped inside `try: ... except Exception: return _safe_fallback(state)`.
-
-- [ ] **Step 4: Run full pytest suite + `py run.py --check --all`**
-  Run: `py -m pytest tests/ -v` and `py run.py --check --all`
-  Expected: 100% pytest PASS, `[RESULT] All pre-submission checks PASSED.`, **`0` crashes, `0` NFZ hits, `0` invalid actions**, strong public + synthetic aggregate lift over `151.51` baseline.
-
-- [ ] **Step 5: Commit**
-  `git add bot.py tests/test_dispatcher.py && git commit -m "feat: complete Regret2Dispatcher with exact scoring rate and fail-safe"`
+- [ ] **Step 3: Commit**
+  `git add bot.py tests/test_invariants.py && git commit -m "feat: wire projected-final Regret2Dispatcher, 1-pad serialization, and fail-safe"`
 
 ---
 
-### Task 8: Bounded Generalization Benchmark Loop, Pre-Submission Gate & Video Replay Export
+### Task 8: Bounded Anti-Overfit Optimization Loop, Freeze & Video Replay Export
 
 **Files:**
-- Modify: `bot.py` (only kept winning single-hypothesis improvements)
-- Create: `<team_code>.py` (verified final copy once user supplies `<team_code>`)
-- Create: `analysis/BENCHMARK_LEDGER.md` (run ledger per `benchmark-optimization-loop`)
+- Modify: `bot.py` (promoted winning single-hypothesis variants ONLY)
+- Create: `<team_code>.py` (final verified copy)
+- Create: `analysis/BENCHMARK_LEDGER.md`
 
-**Interfaces:**
-- Consumes: `tests/synthetic_maps.py`, `run.py`, `analysis/EVAL_AND_OPTIMIZATION_LOOP.md`
-- Produces: Frozen `<team_code>.py`, verified `analysis/BENCHMARK_LEDGER.md`, and Compare-Mode replay JSONs (`viewer/baseline_pub04.json`, `viewer/final_pub04.json`, `viewer/final_pub03.json`).
+- [ ] **Step 1: Run bounded single-hypothesis tuning (`<= 8` variants, stop by H3.5)**
+  Log every variant in `analysis/BENCHMARK_LEDGER.md`. Promote ONLY if `crashes == nfz == invalid == 0` across all 11 maps, `py run.py --check --all` passes (`< 8,000 ms` CPU, `< 150 ms` max wall), and `0.70 * Synth_Final + 0.30 * Pub_Final` improves without regressing public `Min`.
 
-- [ ] **Step 1: Run bounded one-hypothesis optimization loop (`<= 8` focused variants max)**
-  Test one hypothesis at a time (e.g., charge target threshold, pad pressure multiplier, 2-stop pair cone threshold, relay Gate 2 backlog threshold, recon pre-staging offset), logging every variant in `analysis/BENCHMARK_LEDGER.md`. **Anti-Goodhart promotion gate:** promote ONLY if (a) `0` crashes, `0` NFZ hits, `0` invalid actions, (b) `py run.py --check --all` passes 100% deterministic with `< 8,000 ms` CPU, AND (c) **7-map synthetic unseen aggregate improves without regressing public `Min`**.
-
-- [ ] **Step 2: Run full independent verification (`verification-before-completion`)**
+- [ ] **Step 2: Freeze `<team_code>.py` & run full independent verification**
   Run:
-  - `py -m pytest tests/ -v`
+  - `py -m pytest tests/test_invariants.py tests/eval_suite.py -v`
   - `py run.py --bot <team_code>.py --all --no-snapshots`
   - `py run.py --bot <team_code>.py --check --all`
   - `git diff skyfleet/ scenarios/ run.py` (must be empty!)
-  Expected: Exit code `0` on all commands; `0` crashes, `0` NFZ hits, `0` invalid actions; `100%` determinism.
 
 - [ ] **Step 3: Export Viewer v2 Compare-Mode replays for the 30% Explanatory Video**
-  Run:
   - `py run.py --bot <team_code>.py --scenario pub_04_frontier_relay --save-replay viewer/final_pub04.json`
   - `py run.py --bot <team_code>.py --scenario pub_03_cold_chain_surge --save-replay viewer/final_pub03.json`
-  - `py run.py --bot <team_code>.py --scenario pub_02_gale_corridor --save-replay viewer/final_pub02.json`
-  Verify JSON files exist and load cleanly in Viewer v2 (`V` Presentation Mode).
+  - `py run.py --bot <team_code>.py --scenario pub_01_valley_ops --save-replay viewer/final_pub01.json`
 
-- [ ] **Step 4: Commit frozen submission & ledger**
+- [ ] **Step 4: Commit & push frozen submission**
   `git add bot.py <team_code>.py analysis/BENCHMARK_LEDGER.md && git commit -m "chore: freeze verified Decode the Storm controller and benchmark ledger"`
-
----
-
-## Plan Self-Review (`writing-plans` Checklist)
-1. **Spec Coverage:** Every module in `analysis/ARCHITECTURE.md` (`TopologyFleetDrafter`, `WorldPredictor`, `HazardRouter`, `SafetyShield` + `PreValidator`, `CandidateGenerator`, `RelayGenerator`, `Regret2Dispatcher`) and all 32 requirements in `analysis/REQUIREMENTS.md` map 1-to-1 to Tasks 1–8.
-2. **Step Scan:** Every step gives exact file paths, concrete Python signatures, concrete test names/assertions, and exact shell verification commands.
-3. **Type Consistency:** `WorldPredictor`, `HazardRouter`, `SafetyShield`, `prevalidate_actions`, `draft_fleet`, `CandidateGenerator`, and `generate_relay_candidates` match verbatim across every `Consumes` and `Produces` block.
-4. **Review Focus:** All 5 high-risk failure modes (`EC-01`, `EC-05`, `EC-12`, `EC-13`, `EC-21/22`) are pinned to named unit tests in Tasks 2, 3, and 4.
-5. **Proportion:** Concise signatures and assertions only — zero premature production code written before user approval.
