@@ -762,7 +762,7 @@ class SafetyShield:
                 leg = HazardRouter.plan_leg(
                     predictor, start_tick, sx, sy, hx, hy, HUB_AIM_R, drone_class, payload_w, max_steps=45
                 )
-                if (not leg[0]) or (battery - leg[2] < min_margin):
+                if ((not leg[0]) or (battery - leg[2] < min_margin)) and predictor.storms_at(start_tick):
                     leg_safe = HazardRouter.plan_leg(
                         predictor, start_tick, sx, sy, hx, hy, HUB_AIM_R, drone_class, payload_w, max_steps=45, avoid_storms=True
                     )
@@ -999,6 +999,17 @@ class SafetyShield:
 
         # Emergency RTB override (never crash!)
         if at_hub_now:
+            nfz_on_hub = bool(nfzs0 and _pt_in_circles(sx, sy, nfzs0)) or bool(
+                predictor.active_nfzs_at(t0 + 1) and _pt_in_circles(sx, sy, predictor.active_nfzs_at(t0 + 1))
+            )
+            if not nfz_on_hub:
+                return {"type": "IDLE", "drone_id": did, "debug_label": "shield_dock"}
+            # Rare edge case: NFZ activating directly on current hub -> evacuate to nearest NFZ-free hub!
+            other_hubs = [h for h in hubs if math.hypot(sx - float(h["x"]), sy - float(h["y"])) > HUB_SAFE_R]
+            if other_hubs:
+                evac = SafetyShield.best_recovery_hub(predictor, t0, sx, sy, dcls, exact_w, other_hubs, bat, min_margin=0.02)
+                if evac is not None and evac[1][3] == 0 and evac[1][6] is not None:
+                    return {"type": "MOVE", "drone_id": did, "x": evac[1][6][0], "y": evac[1][6][1], "debug_label": "evac_nfz"}
             return {"type": "IDLE", "drone_id": did, "debug_label": "shield_dock"}
 
         # End-of-horizon hover survival beats suicidal late-game rtb_last (fixes syn_02 & pub_03 late crashes!)
@@ -1252,8 +1263,11 @@ def draft_fleet(config: dict[str, Any]) -> list[dict[str, str]] | None:
                     if not _add("SCOUT"):
                         break
 
-        # 4. Upgrade SCOUT -> RUNNER (+30) on leftover 30..79 credits (keep >= 2 SCOUT on normal maps, >= 1 always)
-        min_scouts = 2 if (budget >= 850 and not low_pad) else (1 if (budget >= 230 and max_size >= 2) else 0)
+        # 4. Upgrade SCOUT -> RUNNER (+30) on leftover 30..79 credits (keep >= 2 SCOUT on normal maps, >= 1 when recon/normal)
+        min_scouts = (
+            2 if (budget >= 850 and not low_pad)
+            else (0 if (budget < 340 and def_heavy >= 2 and not has_recon) else (1 if (budget >= 230 and max_size >= 2) else 0))
+        )
         while budget - spent >= 30 and "SCOUT" in classes and classes.count("SCOUT") > min_scouts:
             classes[classes.index("SCOUT")] = "RUNNER"
             spent += 30
@@ -1457,6 +1471,13 @@ class CandidateGenerator:
             deliv_ticks: list[int] = []
             for s_idx, o in enumerate(seq):
                 ox, oy = float(o["x"]), float(o["y"])
+                # O(1) optimistic expiry & battery pre-screen before expensive leg rollout!
+                d_opt_leg = max(0.0, math.hypot(ox - cur_x, oy - cur_y) - DELIVER_AIM_R)
+                min_t_leg = max(1, int(d_opt_leg / (max_spd + 12.0)))
+                if cur_t + min_t_leg > int(o["expire_tick"]) or cur_t + min_t_leg >= max_ticks:
+                    return None
+                if tot_bat + (d_opt_leg / (max_spd + 12.0)) * (base_dr + DIST_DRAIN_COEFF * max_spd + WEIGHT_DRAIN_COEFF * rem_w) > max_bat:
+                    return None
                 nxt = (float(seq[s_idx + 1]["x"]), float(seq[s_idx + 1]["y"])) if s_idx + 1 < len(seq) else None
                 ckey = (
                     "L",
@@ -1966,6 +1987,7 @@ class CandidateGenerator:
                     "x": rx,
                     "y": ry,
                     "active_tick": int(rz["active_tick"]),
+                    "expire_tick": int(rz.get("expire_tick", max_ticks)),
                     "hidden_count": int(rz.get("hidden_order_count", 6)),
                     "readiness": readiness,
                 }
@@ -2706,12 +2728,17 @@ class SkyFleetController:
                 eta_rz = max(1, math.ceil(d_rz / _SPEC[dcls][0]))
                 if t0 + eta_rz < rz["active_tick"] - 1:
                     continue
+                rz_slack = int(rz.get("expire_tick", max_ticks)) - (t0 + eta_rz)
+                if rz_slack < 0:
+                    continue
                 if d_rz > 480.0 and dcls != "SCOUT":
                     continue
                 rem_frac = max(0.2, min(1.0, (max_ticks - t0 - eta_rz) / 140.0))
                 rz_pts = (700.0 * 0.55 * rz["hidden_count"] * 420.0 / w_tot) * rem_frac * rz["readiness"]
                 rz_ticks = max(3.0, 2.0 * eta_rz + 2.0)
                 rz_rate = (rz_pts * 2.25) / (rz_ticks ** 0.90)
+                if rz_slack <= 22:
+                    rz_rate *= 1.0 + 0.08 * (23 - rz_slack)
                 if dcls == "SCOUT":
                     rz_rate *= 1.35
                 if commit == ("RECON", rz["zone_id"]):
