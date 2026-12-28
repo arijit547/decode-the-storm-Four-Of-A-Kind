@@ -299,7 +299,14 @@ def test_drafter_extreme_budgets_low_pads_and_heavy_default(budget: int, max_siz
     spent = sum(int(DRONE_SPECS[d["drone_class"]]["cost"]) for d in norm)
     if len(norm) < max_size:
         assert budget - spent < 80, f"Wasted budget {budget - spent} on budget={budget}, pads={pads}"
-    if budget >= 230 and max_size >= 2:
+    if budget >= 340 and max_size >= 3:
+        classes = {d["drone_class"] for d in norm}
+        assert "HEAVY" in classes and "SCOUT" in classes and "RUNNER" in classes
+    elif budget >= 240 and max_size >= 3 and def_heavy <= 1:
+        assert len(norm) >= 3
+        if sum(1 for p in pads if p > 0) >= 2:
+            assert len({d["home_hub"] for d in norm}) >= 2
+    elif budget >= 230 and max_size >= 2:
         classes = {d["drone_class"] for d in norm}
         assert "HEAVY" in classes and "SCOUT" in classes
     if def_heavy == 4 and budget >= 1050 and max_size >= 6:

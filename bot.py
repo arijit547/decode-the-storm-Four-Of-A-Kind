@@ -634,17 +634,18 @@ class HazardRouter:
         payload_w: float,
         max_steps: int = 50,
         next_xy: tuple[float, float] | None = None,
+        avoid_storms: bool = False,
     ) -> tuple[bool, int, float, int, float, float, tuple[float, float] | None]:
         """Plan direct or 4-offset detour leg. Returns (ok, ticks, bat, nfz_hits, ex, ey, first_cmd)."""
         res = HazardRouter._rollout_waypoints(
             predictor, start_tick, sx, sy, [(tx, ty, stop_radius)], drone_class, payload_w, max_steps, next_xy
         )
         ok, ticks, bat, n_hits, s_hits, ex, ey, fcmd, blocker = res
-        if ok and n_hits == 0 and s_hits < 3:
+        if ok and n_hits == 0 and (s_hits == 0 if avoid_storms else s_hits < 3):
             return ok, ticks, bat, n_hits, ex, ey, fcmd
 
         best = (ok, ticks, bat, n_hits, ex, ey, fcmd)
-        best_key = (n_hits, 0 if ok else 1, ticks + bat / CHARGE_RATE_PER_TICK)
+        best_key = (n_hits, 0 if ok else 1, bat if avoid_storms else (ticks + bat / CHARGE_RATE_PER_TICK))
 
         if blocker is not None:
             bx, by, br = blocker
@@ -682,7 +683,7 @@ class HazardRouter:
                     (tx, ty, stop_radius),
                 ],
             )
-            plans_to_try = detour_plans[2:] if (ok and n_hits == 0) else detour_plans
+            plans_to_try = detour_plans[2:] if (ok and n_hits == 0 and not avoid_storms) else detour_plans
             for wps in plans_to_try:
                 cand = HazardRouter._rollout_waypoints(
                     predictor,
@@ -696,7 +697,7 @@ class HazardRouter:
                     next_xy,
                 )
                 c_ok, c_t, c_b, c_nh, _, c_ex, c_ey, c_fc, _ = cand
-                c_key = (c_nh, 0 if c_ok else 1, c_t + c_b / CHARGE_RATE_PER_TICK)
+                c_key = (c_nh, 0 if c_ok else 1, c_b if avoid_storms else (c_t + c_b / CHARGE_RATE_PER_TICK))
                 if c_key < best_key:
                     best_key = c_key
                     best = (c_ok, c_t, c_b, c_nh, c_ex, c_ey, c_fc)
@@ -761,6 +762,12 @@ class SafetyShield:
                 leg = HazardRouter.plan_leg(
                     predictor, start_tick, sx, sy, hx, hy, HUB_AIM_R, drone_class, payload_w, max_steps=45
                 )
+                if (not leg[0]) or (battery - leg[2] < min_margin):
+                    leg_safe = HazardRouter.plan_leg(
+                        predictor, start_tick, sx, sy, hx, hy, HUB_AIM_R, drone_class, payload_w, max_steps=45, avoid_storms=True
+                    )
+                    if leg_safe[0] and (not leg[0] or (leg_safe[3], leg_safe[2]) < (leg[3], leg[2])):
+                        leg = leg_safe
             ok, ticks, bat, n_hits, _, _, _ = leg
             if not ok:
                 continue
@@ -1015,7 +1022,7 @@ class SafetyShield:
         best_last: tuple[int, float, int, tuple[float, float]] | None = None
         for h_lr in hubs:
             leg_lr = HazardRouter.plan_leg(
-                predictor, t0, sx, sy, float(h_lr["x"]), float(h_lr["y"]), HUB_AIM_R, dcls, exact_w, 36
+                predictor, t0, sx, sy, float(h_lr["x"]), float(h_lr["y"]), HUB_AIM_R, dcls, exact_w, 36, avoid_storms=True
             )
             if leg_lr[0] and leg_lr[6] is not None:
                 cand_lr = (leg_lr[3], leg_lr[2], leg_lr[1], leg_lr[6])
@@ -1195,11 +1202,21 @@ def draft_fleet(config: dict[str, Any]) -> list[dict[str, str]] | None:
                 return True
             return False
 
-        # 1. Hedged class floors (including low-budget 230..339 tier)
+        # 1. Hedged class floors (micro-budget 240..339 prefers 3 fast drones for 30% coverage_factor unless heavy-heavy!)
+        micro_3 = (240 <= budget < 340 and max_size >= 3 and def_heavy <= 1)
         if budget >= 340 and max_size >= 3:
             _add("HEAVY")
             _add("RUNNER")
             _add("SCOUT")
+        elif micro_3:
+            if budget >= 270:
+                _add("RUNNER")
+                _add("SCOUT")
+                _add("SCOUT")
+            else:
+                _add("SCOUT")
+                _add("SCOUT")
+                _add("SCOUT")
         elif budget >= 230 and max_size >= 2:
             _add("HEAVY")
             _add("SCOUT")
@@ -1209,10 +1226,10 @@ def draft_fleet(config: dict[str, Any]) -> list[dict[str, str]] | None:
             _add("SCOUT")
 
         # 2. Cap HEAVY at speed-optimal target_heavy (never bloat fleet with slow 22u/t HEAVY units!)
-        base_heavy = 2 if budget >= 850 else 1
+        base_heavy = 2 if budget >= 850 else (0 if micro_3 else 1)
         if p_total <= 2 and budget >= 900:
             base_heavy = 3
-        target_heavy = max(base_heavy, def_heavy)
+        target_heavy = 0 if micro_3 else max(base_heavy, def_heavy)
         reserve_scout = 80 if (budget >= 230 and max_size >= 2 and "SCOUT" not in classes) else 0
         while classes.count("HEAVY") < target_heavy and len(classes) < max_size:
             if spent + 150 + reserve_scout <= budget:
@@ -1250,13 +1267,17 @@ def draft_fleet(config: dict[str, Any]) -> list[dict[str, str]] | None:
         # 6. Strict draft order HEAVY -> RUNNER -> SCOUT for 0-tick UNLOAD->LOAD handoffs
         classes.sort(key=lambda c: CLASS_RANK[c])
 
-        # 7. Assign home_hub proportionally to max(1, charge_pads), placing >=1 SCOUT near earliest recon
+        # 7. Assign home_hub proportionally to charge_pads (round-robin on small micro-fleets so no hub is left empty!)
         hub_slots: list[str] = []
         sorted_hubs = sorted(hubs, key=lambda h: (-int(h.get("charge_pads", 0)), str(h["id"])))
-        for h in sorted_hubs:
-            w_p = int(h.get("charge_pads", 0))
-            if w_p > 0:
-                hub_slots.extend([str(h["id"])] * w_p)
+        powered_hub_ids = [str(h["id"]) for h in sorted_hubs if int(h.get("charge_pads", 0)) > 0]
+        if powered_hub_ids and len(classes) <= len(powered_hub_ids) + 1:
+            hub_slots = list(powered_hub_ids)
+        else:
+            for h in sorted_hubs:
+                w_p = int(h.get("charge_pads", 0))
+                if w_p > 0:
+                    hub_slots.extend([str(h["id"])] * w_p)
         if not hub_slots:
             hub_slots = [str(h["id"]) for h in sorted_hubs]
 
