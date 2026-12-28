@@ -30,6 +30,18 @@ py tests/eval_suite.py --bot DD-2026-XYQ67J07.py
 - `pub_03_cold_chain_surge`: **`654.53`** (`0/0/0`)
 - `pub_04_frontier_relay`: **`589.10`** (`0/0/0`, up from `100.22` starter baseline)
 
+## Live Gameplay Impressions (Viewer v2)
+
+### Cold Chain Surge (`pub_03_cold_chain_surge` — Final `654.53 pts`, `0/0/0`)
+*Captured at tick `96 / 239` (`551.69 pts` live): navigating simultaneous `H1 OUTAGE`, active `NFZ-1`, and Storm `S1` while maintaining `125/125` Safety and `1/1` Recon.*
+
+![Cold Chain Surge Live Gameplay](analysis/screenshots/gameplay_pub03_cold_chain.png)
+
+### Frontier Relay (`pub_04_frontier_relay` — Final `589.10 pts`, `0/0/0`)
+*Captured at tick `130 / 239` (`541.42 pts` live): coordinating cross-corridor multi-order relays and detours around `S1 SURGE`, active `NFZ-1`, and `H3 OUTAGE` with zero crashes.*
+
+![Frontier Relay Live Gameplay](analysis/screenshots/gameplay_pub04_frontier_relay.png)
+
 ## Controller Architecture Highlights
 
 1. **Adaptive Topology Fleet Drafter (`select_fleet`):** Budget- and geometry-aware class mix (`HEAVY` / `RUNNER` / `SCOUT`) with powered-hub distribution, micro-budget (`$240–$339`) 3-drone spread, and `HEAVY -> RUNNER -> SCOUT` execution ordering for same-tick relay handoffs.
