@@ -1,3 +1,52 @@
+# Four Of A Kind (`DD-2026-XYQ67J07`) — Decode the Storm Final Round
+
+**Team:** `Four_Of_A_Kind` · **Team Code:** `DD-2026-XYQ67J07` · **Submission File:** [`DD-2026-XYQ67J07.py`](DD-2026-XYQ67J07.py) (byte-identical to [`bot.py`](bot.py)) · **Engine:** `2.1.0`
+
+## Quick Verification
+
+```bash
+# Official security, draft, runtime, and determinism self-check (all 4 public maps)
+py run.py --bot DD-2026-XYQ67J07.py --check --all
+
+# Full score breakdown across all 4 public maps
+py run.py --bot DD-2026-XYQ67J07.py --all --no-snapshots
+
+# 24 unit/safety invariants + 11-map generalization suite (4 public + 7 unseen synthetic)
+py -m pytest tests/test_invariants.py -v
+py tests/eval_suite.py --bot DD-2026-XYQ67J07.py
+```
+
+## Verified Results (`V12` Frozen Submission)
+
+| Benchmark Suite | Final (`0.70*Avg + 0.30*Min`) | Avg | Worst Map (Min) | Crashes / NFZ / Invalid | Runtime (`MaxCPU` / `MaxWall`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Official Public (4 maps)** | **`617.04`** | `629.01` | `589.10` (`pub_04`) | `0 / 0 / 0` | `5.25 s` / `86.8 ms` |
+| **Unseen Synthetic Suite (7 maps)** | **`624.75`** | `642.09` | `584.31` (`syn_01`) | `0 / 0 / 0` | `< 6.0 s` / `< 100 ms` |
+| **Extended Stress & Holdout (54+ unseen maps)** | — | — | `0` failures | `0 / 0 / 0` | 100% deterministic |
+
+**Public Map Breakdown (`py run.py --bot DD-2026-XYQ67J07.py --check --all` — PASS):**
+- `pub_01_valley_ops`: **`637.04`** (`0/0/0`)
+- `pub_02_gale_corridor`: **`635.36`** (`0/0/0`)
+- `pub_03_cold_chain_surge`: **`654.53`** (`0/0/0`)
+- `pub_04_frontier_relay`: **`589.10`** (`0/0/0`, up from `100.22` starter baseline)
+
+## Controller Architecture Highlights
+
+1. **Adaptive Topology Fleet Drafter (`select_fleet`):** Budget- and geometry-aware class mix (`HEAVY` / `RUNNER` / `SCOUT`) with powered-hub distribution, micro-budget (`$240–$339`) 3-drone spread, and `HEAVY -> RUNNER -> SCOUT` execution ordering for same-tick relay handoffs.
+2. **Engine-Exact `WorldPredictor` & Hazard-Aware Routing:** Models wind-coupled storm drift, surge ramps, NFZ activation windows, and hub blackouts using exact segment-circle intersection and wind-compensated perimeter docking.
+3. **Global Connected-Component Exact Set-Packing Assignment:** Solves optimal `(drone, mission)` matching over disjoint connected components (with deterministic greedy fallback) using scale-invariant power-law ScoreRate (`net_pts / eff_ticks^0.90`) and explicit `CRITICAL` SLA priority separation.
+4. **Multi-Stop Batching, Relays & Passive Recon:** Evaluates multi-order corridor bundles, hub-to-hub trunk relays, and expire-aware passive recon sweeps (`rz_slack`) without hardcoding map IDs or coordinates.
+5. **Delivery-Aware `SafetyShield` & Zero-Crash Recovery:** Enforces pre-action battery/return feasibility, active-NFZ evacuation guards (including NFZ-on-hub), storm-detour emergency recovery, 0-pad unpowered hub handling, and late-game hover protection.
+
+## Engineering Documentation & Replays
+
+- **Experiment Ledger (`V0`–`V12`):** [`analysis/BENCHMARK_LEDGER.md`](analysis/BENCHMARK_LEDGER.md)
+- **Architecture & Edge-Case Specs:** [`analysis/ARCHITECTURE.md`](analysis/ARCHITECTURE.md), [`analysis/EDGE_CASES.md`](analysis/EDGE_CASES.md)
+- **Automated Test Suites:** [`tests/test_invariants.py`](tests/test_invariants.py) (24 invariants), [`tests/eval_suite.py`](tests/eval_suite.py)
+- **Compare-Mode Replays:** `viewer/replays/baseline_pub04.json` vs `viewer/replays/final_pub01.json`..`final_pub04.json`
+
+---
+
 # Decode the Storm — Participant Guide
 
 **Decode December Final Round** · Engine `2.1.0` · 5 hours · 40 teams · AI & coding agents allowed · Top-3 podium selection
