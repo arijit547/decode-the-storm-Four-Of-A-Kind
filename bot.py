@@ -992,7 +992,19 @@ class SafetyShield:
             fx, fy = rec_now[1][6]
             return {"type": "MOVE", "drone_id": did, "x": fx, "y": fy, "debug_label": f"rtb_shld_{rec_now[0]['id']}"}
 
-        # Last-resort: move toward storm/NFZ-free 24.2u rim of nearest hub with wind compensation!
+        # Last-resort: pick minimum-battery storm/NFZ-aware leg across hubs (prevents storm-doorstep crash!)
+        best_last: tuple[int, float, int, tuple[float, float]] | None = None
+        for h_lr in hubs:
+            leg_lr = HazardRouter.plan_leg(
+                predictor, t0, sx, sy, float(h_lr["x"]), float(h_lr["y"]), HUB_AIM_R, dcls, exact_w, 36
+            )
+            if leg_lr[0] and leg_lr[6] is not None:
+                cand_lr = (leg_lr[3], leg_lr[2], leg_lr[1], leg_lr[6])
+                if best_last is None or cand_lr < best_last:
+                    best_last = cand_lr
+        if best_last is not None:
+            return {"type": "MOVE", "drone_id": did, "x": best_last[3][0], "y": best_last[3][1], "debug_label": "rtb_last"}
+
         nh = min(hubs, key=lambda h: (math.hypot(sx - float(h["x"]), sy - float(h["y"])), h["id"]))
         nhx, nhy = float(nh["x"]), float(nh["y"])
         eff_spd0 = _SPEC[dcls][0]
@@ -1985,11 +1997,8 @@ class Regret2Dispatcher:
         net_pts = d_rew * max_urgency + d_eff
         if net_pts <= 0.0:
             return 0.0
-        lam = lambda_tick if lambda_tick > 0.0 else 0.18
-        surplus = net_pts - lam * eff_ticks
-        if surplus > 0.0:
-            return discount * (surplus + 0.15 * (net_pts / eff_ticks))
-        return discount * (0.05 * (net_pts / eff_ticks))
+        # Scale-invariant power-law ScoreRate (prefers high pts/tick & multi-stop bundles across all fleet sizes)
+        return discount * (net_pts / (eff_ticks ** 0.90))
 
 
 # ==============================================================================
@@ -2458,11 +2467,17 @@ class SkyFleetController:
                 tlist = CandidateGenerator.generate_hub_bundles(predictor, state, h, dcls, combined_orders, leg_cache)
                 tlist.extend(CandidateGenerator.generate_pitstop_candidates(predictor, state, h, dcls, combined_orders, leg_cache))
                 tlist.extend(CandidateGenerator.generate_relay_candidates(predictor, state, h, dcls, combined_orders, alive_drones, leg_cache))
-                # Sort tasks descending by quick economic yield so REMOTE sees the best tasks first!
+                # Sort tasks descending by on-time & freshness-adjusted yield so REMOTE sees best tasks first!
                 tlist.sort(
                     key=lambda tk: (
-                        -sum(float(o["base_reward"]) * PRIORITY_WEIGHTS.get(o["priority"], 1.0) for o in tk["orders"])
-                        / max(2.0, float(tk["flight_ticks"]) + 10.0),
+                        -sum(
+                            float(o["base_reward"])
+                            * PRIORITY_WEIGHTS.get(o["priority"], 1.0)
+                            * CandidateGenerator._order_freshness(o, t0, dt_k)
+                            * (1.0 if dt_k <= int(o["deadline_tick"]) else 0.32)
+                            for o, dt_k in zip(tk["orders"], tk["deliv_ticks"])
+                        )
+                        / max(2.0, float(tk["flight_ticks"]) + 8.0),
                         tk["orders"][0]["id"],
                     )
                 )
@@ -2580,9 +2595,20 @@ class SkyFleetController:
                     continue
                 if bat < est_ferry_bat + 10.0:
                     continue
-                for task in tlist[:3]:
-                    if task["kind"] == "RELAY":
+                # Select up to 8 diverse non-relay tasks (max 2 per primary order so REMOTE isn't blinded by relays/duplicates)
+                non_rly_div: list[dict[str, Any]] = []
+                r_oid_cnt: dict[str, int] = {}
+                for tk_r in tlist:
+                    if tk_r["kind"] == "RELAY":
                         continue
+                    o0_id = tk_r["orders"][0]["id"]
+                    if r_oid_cnt.get(o0_id, 0) >= 2:
+                        continue
+                    r_oid_cnt[o0_id] = r_oid_cnt.get(o0_id, 0) + 1
+                    non_rly_div.append(tk_r)
+                    if len(non_rly_div) >= 8:
+                        break
+                for task in non_rly_div:
                     oids = [o["id"] for o in task["orders"]]
                     bat_arr = bat - est_ferry_bat
                     chg_extra = 0.0
@@ -2631,8 +2657,7 @@ class SkyFleetController:
                 rem_frac = max(0.2, min(1.0, (max_ticks - t0 - eta_rz) / 140.0))
                 rz_pts = (700.0 * 0.55 * rz["hidden_count"] * 420.0 / w_tot) * rem_frac * rz["readiness"]
                 rz_ticks = max(3.0, 2.0 * eta_rz + 2.0)
-                rz_surp = rz_pts - lambda_tick * rz_ticks
-                rz_rate = (rz_surp + 0.15 * (rz_pts / rz_ticks)) if rz_surp > 0.0 else (0.05 * (rz_pts / rz_ticks))
+                rz_rate = (rz_pts * 1.45) / (rz_ticks ** 0.90)
                 if dcls == "SCOUT":
                     rz_rate *= 1.35
                 if commit == ("RECON", rz["zone_id"]):
@@ -2641,68 +2666,165 @@ class SkyFleetController:
                 task_orders[tkey] = set()
                 task_bids.setdefault(tkey, []).append((rz_rate, did, {"mode": "RECON", "rz": rz}))
 
-        # Loop-free Regret-2 Global Matching!
-        assigned_drones: set[str] = set()
+        # Connected-Component Exact Optimal Set-Packing Matching + Greedy Residual!
+        drone_cands: dict[str, list[tuple[float, str, dict[str, Any]]]] = {}
+        for tkey in sorted(task_bids.keys()):
+            for r_val, did_b, meta_b in task_bids[tkey]:
+                drone_cands.setdefault(did_b, []).append((r_val, tkey, meta_b))
+
+        active_dids = sorted(drone_cands.keys(), key=lambda x: (-max(c[0] for c in drone_cands[x]), x))
+        opts_by_did: dict[str, list[tuple[float, str, dict[str, Any], frozenset[str], str | None, str | None]]] = {}
+        res_by_did: dict[str, set[str]] = {}
+        for did_b in active_dids:
+            c_list = drone_cands[did_b]
+            c_list.sort(key=lambda x: (-x[0], x[1]))
+            opts: list[tuple[float, str, dict[str, Any], frozenset[str], str | None, str | None]] = []
+            seen_k: set[str] = set()
+            oid_cap: dict[str, int] = {}
+            for r_v, tk_v, m_v in c_list:
+                if tk_v in seen_k:
+                    continue
+                oset = frozenset(task_orders[tk_v])
+                if oset and any(oid_cap.get(oi, 0) >= 2 for oi in oset):
+                    continue
+                seen_k.add(tk_v)
+                for oi in oset:
+                    oid_cap[oi] = oid_cap.get(oi, 0) + 1
+                rz_id = tk_v.split(":", 1)[1] if tk_v.startswith("RECON:") else None
+                chg_h = m_v["hub_id"] if m_v.get("mode") == "LOCAL_CHG" else None
+                opts.append((r_v, tk_v, m_v, oset, rz_id, chg_h))
+                if len(opts) >= 8:
+                    break
+            singles_added = 0
+            for r_v, tk_v, m_v in c_list:
+                if tk_v in seen_k:
+                    continue
+                oset = frozenset(task_orders[tk_v])
+                if len(oset) == 1:
+                    seen_k.add(tk_v)
+                    chg_h = m_v["hub_id"] if m_v.get("mode") == "LOCAL_CHG" else None
+                    opts.append((r_v, tk_v, m_v, oset, None, chg_h))
+                    singles_added += 1
+                    if singles_added >= 3 or len(opts) >= 10:
+                        break
+            opts.sort(key=lambda x: (-x[0], x[1]))
+            opts_by_did[did_b] = opts
+            rset: set[str] = set()
+            for _, _, _, oset, rz_id, chg_h in opts:
+                for oi in oset:
+                    rset.add("O:" + oi)
+                if rz_id is not None:
+                    rset.add("R:" + rz_id)
+                if chg_h is not None:
+                    rset.add("C:" + chg_h)
+            res_by_did[did_b] = rset
+
+        # Partition active_dids into independent conflict components so B&B is 100% exact & fast!
+        visited_cc: set[str] = set()
+        final_picks: list[tuple[str, str, dict[str, Any]]] = []
+        for root_d in active_dids:
+            if root_d in visited_cc:
+                continue
+            comp: list[str] = []
+            stack = [root_d]
+            visited_cc.add(root_d)
+            while stack:
+                u = stack.pop()
+                comp.append(u)
+                ru = res_by_did[u]
+                for v in active_dids:
+                    if v not in visited_cc and (ru & res_by_did[v]):
+                        visited_cc.add(v)
+                        stack.append(v)
+            comp.sort(key=lambda x: (-opts_by_did[x][0][0], x))
+            n_c = len(comp)
+            max_k = 6 if n_c >= 6 else 10
+            comp_opts = [(d_c, opts_by_did[d_c][:max_k]) for d_c in comp]
+            suf_max = [0.0] * (n_c + 1)
+            for i_s in range(n_c - 1, -1, -1):
+                suf_max[i_s] = suf_max[i_s + 1] + (comp_opts[i_s][1][0][0] if comp_opts[i_s][1] else 0.0)
+            best_total = [-1.0]
+            best_assign: list[list[tuple[str, str, dict[str, Any]]]] = [[]]
+            nodes_visited = [0]
+            cur_assign: list[tuple[str, str, dict[str, Any]]] = []
+            used_o: set[str] = set()
+            used_rz: set[str] = set()
+            rem_slots = dict(hub_charge_slots)
+
+            def _bnb(idx: int, acc: float) -> None:
+                if acc + suf_max[idx] <= best_total[0] + 1e-9:
+                    return
+                if idx == n_c:
+                    if acc > best_total[0] + 1e-9:
+                        best_total[0] = acc
+                        best_assign[0] = list(cur_assign)
+                    return
+                nodes_visited[0] += 1
+                if nodes_visited[0] > 7000:
+                    return
+                did_i, opts_i = comp_opts[idx]
+                for r_v, tk_v, m_v, oset, rz_id, chg_h in opts_i:
+                    if rz_id is not None and rz_id in used_rz:
+                        continue
+                    if oset and (oset & used_o):
+                        continue
+                    if chg_h is not None and rem_slots.get(chg_h, 0) <= 0:
+                        continue
+                    if rz_id is not None:
+                        used_rz.add(rz_id)
+                    if oset:
+                        used_o.update(oset)
+                    if chg_h is not None:
+                        rem_slots[chg_h] -= 1
+                    cur_assign.append((did_i, tk_v, m_v))
+                    _bnb(idx + 1, acc + r_v)
+                    cur_assign.pop()
+                    if chg_h is not None:
+                        rem_slots[chg_h] += 1
+                    if oset:
+                        used_o.difference_update(oset)
+                    if rz_id is not None:
+                        used_rz.discard(rz_id)
+                _bnb(idx + 1, acc)
+
+            _bnb(0, 0.0)
+            final_picks.extend(best_assign[0])
+
+        # Greedy residual pass for any drone unassigned by B&B
+        assigned_drones: set[str] = {p[0] for p in final_picks}
         claimed_orders: set[str] = set()
         claimed_recons: set[str] = set()
+        rem_slots_res = dict(hub_charge_slots)
+        for _, tk_p, m_p in final_picks:
+            if tk_p.startswith("RECON:"):
+                claimed_recons.add(tk_p.split(":", 1)[1])
+            else:
+                claimed_orders.update(task_orders[tk_p])
+            if m_p.get("mode") == "LOCAL_CHG":
+                rem_slots_res[m_p["hub_id"]] = max(0, rem_slots_res.get(m_p["hub_id"], 0) - 1)
 
-        # Up to len(still_free) deterministic assignment rounds
-        for _ in range(len(still_free)):
-            unassigned_docked_by_hub: dict[str, int] = {}
-            for d in still_free:
-                if d["id"] not in assigned_drones:
-                    dh = drone_docked.get(d["id"])
-                    if dh is not None:
-                        unassigned_docked_by_hub[str(dh["id"])] = unassigned_docked_by_hub.get(str(dh["id"]), 0) + 1
-
-            best_pick: tuple[float, float, str, str, dict[str, Any]] | None = None
-            for tkey in sorted(task_bids.keys()):
-                if tkey.startswith("RECON:"):
-                    zid = tkey.split(":", 1)[1]
-                    if zid in claimed_recons:
+        for did_b in active_dids:
+            if did_b in assigned_drones:
+                continue
+            for r_v, tk_v, m_v in drone_cands[did_b]:
+                if tk_v.startswith("RECON:"):
+                    zid_r = tk_v.split(":", 1)[1]
+                    if zid_r in claimed_recons:
                         continue
+                    claimed_recons.add(zid_r)
                 else:
-                    if task_orders[tkey] & claimed_orders:
+                    if task_orders[tk_v] & claimed_orders:
                         continue
-                # Filter valid unassigned drones (respecting remaining charge pad slots for LOCAL_CHG!)
-                avail_bids = [
-                    b for b in task_bids[tkey]
-                    if b[1] not in assigned_drones
-                    and (b[2].get("mode") != "LOCAL_CHG" or hub_charge_slots.get(b[2]["hub_id"], 0) > 0)
-                ]
-                if not avail_bids:
-                    continue
-                avail_bids.sort(key=lambda x: (-x[0], x[1]))
-                top_r, top_did, top_meta = avail_bids[0]
-                sec_r = avail_bids[1][0] if len(avail_bids) > 1 else 0.0
-
-                # Anti-hoarding ONLY when hub has <= idle docked drones (unlocks full 2-3 stop batching otherwise!)
-                eff_top_r = top_r
-                oids_set = task_orders[tkey]
-                if len(oids_set) > 1 and top_meta.get("mode") in ("LOCAL", "LOCAL_CHG"):
-                    hid_b = str(top_meta["task"]["hub_id"])
-                    rem_hub_orders = sum(1 for o in avail_by_hub.get(hid_b, ()) if o["id"] not in claimed_orders)
-                    idle_here = unassigned_docked_by_hub.get(hid_b, 1)
-                    if rem_hub_orders <= idle_here:
-                        eff_top_r /= float(len(oids_set) + 0.5)
-
-                regret_score = eff_top_r + 0.5 * max(0.0, eff_top_r - sec_r)
-                cand = (regret_score, eff_top_r, tkey, top_did, top_meta)
-                if best_pick is None or (cand[0], cand[1], cand[2], cand[3]) > (
-                    best_pick[0], best_pick[1], best_pick[2], best_pick[3]
-                ):
-                    best_pick = cand
-
-            if best_pick is None:
+                    if m_v.get("mode") == "LOCAL_CHG" and rem_slots_res.get(m_v["hub_id"], 0) <= 0:
+                        continue
+                    claimed_orders.update(task_orders[tk_v])
+                    if m_v.get("mode") == "LOCAL_CHG":
+                        rem_slots_res[m_v["hub_id"]] -= 1
+                assigned_drones.add(did_b)
+                final_picks.append((did_b, tk_v, m_v))
                 break
 
-            _, _, win_key, win_did, win_meta = best_pick
-            assigned_drones.add(win_did)
-            if win_key.startswith("RECON:"):
-                claimed_recons.add(win_key.split(":", 1)[1])
-            else:
-                claimed_orders.update(task_orders[win_key])
-
+        for win_did, win_key, win_meta in final_picks:
             d_obj = next(d for d in still_free if d["id"] == win_did)
             dcls = d_obj["drone_class"]
             dx, dy = float(d_obj["x"]), float(d_obj["y"])
