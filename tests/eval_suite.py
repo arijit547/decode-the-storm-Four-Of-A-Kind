@@ -709,6 +709,9 @@ def test_synthetic_suite_and_11_map_benchmark() -> None:
 
     bot_path = ROOT / "bot.py"
     res = evaluate_bot(bot_path, verbose=True)
+    assert res["totals"]["crashes"] == 0, f"Safety failure: crashes={res['totals']['crashes']}"
+    assert res["totals"]["nfz"] == 0, f"Safety failure: nfz={res['totals']['nfz']}"
+    assert res["totals"]["invalid"] == 0, f"Safety failure: invalid={res['totals']['invalid']}"
     assert res["timing"]["max_init_cpu_ms"] <= 5000.0
     assert res["timing"]["max_cpu_ms"] <= 30000.0
     assert res["timing"]["max_wall_ms"] <= 2000.0

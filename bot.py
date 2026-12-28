@@ -282,6 +282,17 @@ class WorldPredictor:
             return self._nfzs[self.horizon]
         return self._nfzs[idx]
 
+    def movement_at(self, tau: int) -> tuple[
+        tuple[float, float], tuple[tuple[float, float, float], ...], tuple[tuple[float, float, float], ...]
+    ]:
+        """Return wind, storms, and active NFZs for a rollout tick with one index calculation."""
+        idx = tau - self.t0
+        if idx < 0:
+            idx = 0
+        if idx > self.horizon:
+            return self._winds[-1], self._storms[-1], self._nfzs[-1]
+        return self._winds[idx], self._storms[idx], self._nfzs[idx]
+
     def hub_outage_at(self, hub_id: str, tau: int) -> bool:
         wins = self._outages.get(hub_id)
         if not wins:
@@ -316,8 +327,8 @@ class HazardRouter:
         cmd_x: float,
         cmd_y: float,
         eff_speed: float,
-        wx: float,
-        wy: float,
+        drift_x: float,
+        drift_y: float,
     ) -> tuple[float, float]:
         dx = cmd_x - sx
         dy = cmd_y - sy
@@ -325,11 +336,11 @@ class HazardRouter:
         if d > 1e-6:
             step = d if d < eff_speed else eff_speed
             scale = step / d
-            mx = dx * scale + WIND_DRIFT_FACTOR * wx
-            my = dy * scale + WIND_DRIFT_FACTOR * wy
+            mx = dx * scale + drift_x
+            my = dy * scale + drift_y
         else:
-            mx = WIND_DRIFT_FACTOR * wx
-            my = WIND_DRIFT_FACTOR * wy
+            mx = drift_x
+            my = drift_y
         return _clamp_map(sx + mx), _clamp_map(sy + my)
 
     @staticmethod
@@ -431,7 +442,7 @@ class HazardRouter:
         if d_req <= eff_speed + 1e-9:
             cx = _clamp_map(req_x)
             cy = _clamp_map(req_y)
-            nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx, wy)
+            nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx_d, wy_d)
             if math.hypot(nx - tx, ny - ty) <= stop_radius + 0.5:
                 return cx, cy, nx, ny
             # Edge clamping pushed nx outside stop_radius -> shift Q inward toward (tx, ty)
@@ -442,7 +453,7 @@ class HazardRouter:
                 py = ty + alpha * (qy - ty)
                 tcx = _clamp_map(px - wx_d)
                 tcy = _clamp_map(py - wy_d)
-                tnx, tny = HazardRouter._sim_move(sx, sy, tcx, tcy, eff_speed, wx, wy)
+                tnx, tny = HazardRouter._sim_move(sx, sy, tcx, tcy, eff_speed, wx_d, wy_d)
                 err = math.hypot(tnx - tx, tny - ty)
                 if err < best_err:
                     best_err = err
@@ -450,7 +461,7 @@ class HazardRouter:
                 # Also test direct center aim without wind subtraction (edge anchor)
                 tcx2 = _clamp_map(px)
                 tcy2 = _clamp_map(py)
-                tnx2, tny2 = HazardRouter._sim_move(sx, sy, tcx2, tcy2, eff_speed, wx, wy)
+                tnx2, tny2 = HazardRouter._sim_move(sx, sy, tcx2, tcy2, eff_speed, wx_d, wy_d)
                 err2 = math.hypot(tnx2 - tx, tny2 - ty)
                 if err2 < best_err:
                     best_err = err2
@@ -464,7 +475,7 @@ class HazardRouter:
         if dist_q <= 1e-6:
             cx = _clamp_map(sx)
             cy = _clamp_map(sy)
-            nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx, wy)
+            nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx_d, wy_d)
             return cx, cy, nx, ny
 
         hx = dx / dist_q
@@ -484,7 +495,7 @@ class HazardRouter:
         step_d = min(dist_q, eff_speed)
         cx = _clamp_map(sx + ux * step_d)
         cy = _clamp_map(sy + uy * step_d)
-        nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx, wy)
+        nx, ny = HazardRouter._sim_move(sx, sy, cx, cy, eff_speed, wx_d, wy_d)
         return cx, cy, nx, ny
 
     @staticmethod
@@ -508,7 +519,9 @@ class HazardRouter:
         if active_nfzs and _pt_in_circles(sx, sy, active_nfzs):
             eff_speed *= NFZ_SPEED_MULT
 
-        nx, ny = HazardRouter._sim_move(sx, sy, cmd_x, cmd_y, eff_speed, wx, wy)
+        nx, ny = HazardRouter._sim_move(
+            sx, sy, cmd_x, cmd_y, eff_speed, WIND_DRIFT_FACTOR * wx, WIND_DRIFT_FACTOR * wy
+        )
         actual_dist = math.hypot(nx - sx, ny - sy)
         s_hit = 1 if (storms and _seg_hits_circles(sx, sy, nx, ny, storms) is not None) else 0
         n_hit = 1 if (active_nfzs and _seg_hits_circles(sx, sy, nx, ny, active_nfzs) is not None) else 0
@@ -533,6 +546,7 @@ class HazardRouter:
         """Roll out 1 or 2 legs. Returns (ok, ticks, bat, nfz_hits, storm_hits, ex, ey, first_cmd, first_blocker)."""
         max_spd, _, _, base_dr, _, _ = _SPEC[drone_class]
         cx, cy = sx, sy
+        payload_drain = WEIGHT_DRAIN_COEFF * payload_w
         tot_bat = 0.0
         nfz_hits = 0
         storm_hits = 0
@@ -559,9 +573,7 @@ class HazardRouter:
         for step in range(max_steps):
             tau = start_tick + step
             tx, ty, sr = waypoints[wp_idx]
-            storms = predictor.storms_at(tau)
-            nfzs = predictor.active_nfzs_at(tau)
-            wx, wy = predictor.wind_at(tau)
+            (wx, wy), storms, nfzs = predictor.movement_at(tau)
 
             eff_speed = max_spd
             if storms and _pt_in_circles(cx, cy, storms):
@@ -587,7 +599,7 @@ class HazardRouter:
             s_blk = _seg_hits_circles(cx, cy, nx, ny, storms) if storms else None
             n_blk = _seg_hits_circles(cx, cy, nx, ny, nfzs) if nfzs else None
             mult = STORM_BATTERY_MULT if s_blk is not None else 1.0
-            drain = (base_dr + DIST_DRAIN_COEFF * actual_dist + WEIGHT_DRAIN_COEFF * payload_w) * mult
+            drain = (base_dr + DIST_DRAIN_COEFF * actual_dist + payload_drain) * mult
             if n_blk is not None:
                 drain += NFZ_EXTRA_DRAIN
                 nfz_hits += 1
@@ -756,7 +768,8 @@ class SafetyShield:
             if rem_bat < min_margin:
                 continue
             arr_t = start_tick + ticks
-            outage = predictor.hub_outage_at(h["id"], arr_t)
+            no_pads = int(h.get("charge_pads", 0)) < 1
+            outage = no_pads or predictor.hub_outage_at(h["id"], arr_t)
             out_pen = 1 if outage else 0
             # Prefer short outage over long outage if outage is unavoidable
             if outage:
@@ -983,6 +996,12 @@ class SafetyShield:
 
         # End-of-horizon hover survival beats suicidal late-game rtb_last (fixes syn_02 & pub_03 late crashes!)
         if t0 >= max_ticks - 28 and SafetyShield.can_hover_survive(predictor, t0, max_ticks, sx, sy, bat, min_end_bat=0.25):
+            return {"type": "IDLE", "drone_id": did, "debug_label": "shld_hover"}
+
+        # P0 late-game hover safeguard: prefer a forecast-safe stationary finish over a marginal emergency leg
+        if max_ticks - t0 <= 45 and SafetyShield.can_hover_survive(
+            predictor, t0, max_ticks, sx, sy, bat, min_end_bat=2.51
+        ):
             return {"type": "IDLE", "drone_id": did, "debug_label": "shld_hover"}
 
         rec_now = SafetyShield.best_recovery_hub(
@@ -1235,8 +1254,11 @@ def draft_fleet(config: dict[str, Any]) -> list[dict[str, str]] | None:
         hub_slots: list[str] = []
         sorted_hubs = sorted(hubs, key=lambda h: (-int(h.get("charge_pads", 0)), str(h["id"])))
         for h in sorted_hubs:
-            w_p = max(1, int(h.get("charge_pads", 0)))
-            hub_slots.extend([str(h["id"])] * w_p)
+            w_p = int(h.get("charge_pads", 0))
+            if w_p > 0:
+                hub_slots.extend([str(h["id"])] * w_p)
+        if not hub_slots:
+            hub_slots = [str(h["id"]) for h in sorted_hubs]
 
         recon_hub_id: str | None = None
         if recons:
@@ -1359,6 +1381,16 @@ class CandidateGenerator:
 
         if max_pay >= 3.5 and len(top_orders) >= 2:
             pair_cands: list[tuple[float, str, str, tuple[dict[str, Any], dict[str, Any]]]] = []
+            hub_positions = [(float(h["x"]), float(h["y"])) for h in hubs]
+            nearest_return: dict[str, float] = {}
+
+            def return_distance(order: dict[str, Any]) -> float:
+                oid = order["id"]
+                if oid not in nearest_return:
+                    ox_r, oy_r = float(order["x"]), float(order["y"])
+                    nearest_return[oid] = min(math.hypot(ox_r - px, oy_r - py) for px, py in hub_positions)
+                return nearest_return[oid]
+
             for i in range(len(top_orders)):
                 a = top_orders[i]
                 wa = float(a["weight"])
@@ -1383,8 +1415,8 @@ class CandidateGenerator:
                     elif a_p and b_p:
                         seq = (a, b) if (int(a["deadline_tick"]), da) <= (int(b["deadline_tick"]), db) else (b, a)
                     else:
-                        ret_a = min(math.hypot(float(a["x"]) - float(hh["x"]), float(a["y"]) - float(hh["y"])) for hh in hubs)
-                        ret_b = min(math.hypot(float(b["x"]) - float(hh["x"]), float(b["y"]) - float(hh["y"])) for hh in hubs)
+                        ret_a = return_distance(a)
+                        ret_b = return_distance(b)
                         cost_ab = da + dab + ret_b
                         cost_ba = db + dab + ret_a
                         seq = (a, b) if cost_ab <= cost_ba else (b, a)
@@ -1462,11 +1494,12 @@ class CandidateGenerator:
             ret_cands: list[dict[str, Any]] = []
             if hubs_sorted:
                 ret_cands.append(hubs_sorted[0])
-                for h_alt in hubs_sorted[1:]:
-                    if not predictor.hub_outage_at(str(h_alt["id"]), cur_t + 6):
-                        if predictor.hub_outage_at(str(hubs_sorted[0]["id"]), cur_t + 6):
+                h0_unpow = int(hubs_sorted[0].get("charge_pads", 0)) < 1 or predictor.hub_outage_at(str(hubs_sorted[0]["id"]), cur_t + 6)
+                if h0_unpow:
+                    for h_alt in hubs_sorted[1:]:
+                        if int(h_alt.get("charge_pads", 0)) >= 1 and not predictor.hub_outage_at(str(h_alt["id"]), cur_t + 6):
                             ret_cands.append(h_alt)
-                        break
+                            break
 
             best_ret: tuple[float, int, float, str] | None = None
             for h in ret_cands:
@@ -1479,7 +1512,7 @@ class CandidateGenerator:
                 if not rok or rnh > 0:
                     continue
                 arr_ret = cur_t + rticks
-                out_pen = 18.0 if predictor.hub_outage_at(h["id"], arr_ret) else 0.0
+                out_pen = 24.0 if (int(h.get("charge_pads", 0)) < 1 or predictor.hub_outage_at(h["id"], arr_ret)) else 0.0
                 sc_r = rticks + rbat / CHARGE_RATE_PER_TICK + out_pen
                 if best_ret is None or sc_r < best_ret[0]:
                     best_ret = (sc_r, rticks, rbat, str(h["id"]))
@@ -2613,7 +2646,7 @@ class SkyFleetController:
                     bat_arr = bat - est_ferry_bat
                     chg_extra = 0.0
                     if bat_arr < task["bat_needed"]:
-                        if predictor.hub_outage_at(hid, t0 + eta_h):
+                        if int(h.get("charge_pads", 0)) < 1 or predictor.hub_outage_at(hid, t0 + eta_h):
                             continue
                         chg_extra = math.ceil((task["bat_needed"] - bat_arr) / CHARGE_RATE_PER_TICK)
                     shifted_deliv = [dt + eta_h + int(chg_extra) for dt in task["deliv_ticks"]]
@@ -2657,7 +2690,7 @@ class SkyFleetController:
                 rem_frac = max(0.2, min(1.0, (max_ticks - t0 - eta_rz) / 140.0))
                 rz_pts = (700.0 * 0.55 * rz["hidden_count"] * 420.0 / w_tot) * rem_frac * rz["readiness"]
                 rz_ticks = max(3.0, 2.0 * eta_rz + 2.0)
-                rz_rate = (rz_pts * 1.45) / (rz_ticks ** 0.90)
+                rz_rate = (rz_pts * 2.25) / (rz_ticks ** 0.90)
                 if dcls == "SCOUT":
                     rz_rate *= 1.35
                 if commit == ("RECON", rz["zone_id"]):
@@ -2862,7 +2895,9 @@ class SkyFleetController:
                 )
                 if leg[0] and leg[6] is not None:
                     act = {"type": "MOVE", "drone_id": win_did, "x": leg[6][0], "y": leg[6][1], "debug_label": f"seek_{rhid}"}
-                    actions_by_drone[win_did] = SafetyShield.enforce(predictor, state, d_obj, act, order_map, hubs)
+                    enforced = SafetyShield.enforce(predictor, state, d_obj, act, order_map, hubs)
+                    if enforced.get("debug_label") != "shield_dock":
+                        actions_by_drone[win_did] = enforced
 
             elif mode == "RECON":
                 rz = win_meta["rz"]
@@ -2874,7 +2909,9 @@ class SkyFleetController:
                 )
                 if leg[0] and leg[6] is not None:
                     act = {"type": "MOVE", "drone_id": win_did, "x": leg[6][0], "y": leg[6][1], "debug_label": f"scan_{zid}"}
-                    actions_by_drone[win_did] = SafetyShield.enforce(predictor, state, d_obj, act, order_map, hubs)
+                    enforced = SafetyShield.enforce(predictor, state, d_obj, act, order_map, hubs)
+                    if enforced.get("debug_label") != "shield_dock":
+                        actions_by_drone[win_did] = enforced
 
         # Phase D: Unassigned free drones -> serialized 1-pad CHARGE, backlog-weighted RTB, or end-game hover
         unassigned = [d for d in still_free if d["id"] not in actions_by_drone]

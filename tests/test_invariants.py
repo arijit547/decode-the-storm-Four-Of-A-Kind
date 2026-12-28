@@ -178,6 +178,45 @@ def test_end_of_horizon_hover_survival_and_storm_guard() -> None:
     assert bot.SafetyShield.can_hover_survive(pred_nfz, 234, 240, 800.0, 800.0, 20.0) is False
 
 
+def test_late_airborne_recovery_can_finish_by_hovering_and_rejects_nfz() -> None:
+    """Late-game (<=45t) recovery prefers safe hover over suicidal RTB, but rejects hover if NFZ activates."""
+    hub = {"id": "H1", "x": 100.0, "y": 400.0, "charge_pads": 1}
+    state = {"tick": 200, "max_ticks": 240, "hubs": [hub]}
+    drone = {"id": "D01_H", "drone_class": "HEAVY", "x": 700.0, "y": 400.0, "battery": 28.0, "cargo": []}
+    proposed = {"type": "IDLE", "drone_id": drone["id"]}
+    predictor = bot.WorldPredictor(state, {}, {})
+
+    assert bot.SafetyShield.best_recovery_hub(predictor, 200, 700.0, 400.0, "HEAVY", 0.0, [hub], 28.0) is None
+    accepted = bot.SafetyShield.enforce(predictor, state, drone, proposed, {}, [hub])
+    assert accepted["type"] == "IDLE" and accepted["debug_label"] == "shld_hover"
+
+    # Companion case: NFZ activates at hover point -> hover MUST be rejected!
+    state_nfz = {
+        "tick": 200, "max_ticks": 240, "hubs": [hub],
+        "no_fly_zones": [{"id": "N1", "x": 700.0, "y": 400.0, "radius": 60.0, "warn_tick": 195, "start_tick": 215, "end_tick": 235, "status": "WARNING"}],
+    }
+    pred_nfz = bot.WorldPredictor(state_nfz, {}, {}, horizon=45)
+    rejected = bot.SafetyShield.enforce(pred_nfz, state_nfz, drone, proposed, {}, [hub])
+    assert rejected["debug_label"] != "shld_hover"
+
+
+def test_zero_pad_hub_not_preferred_for_charging_or_spawning() -> None:
+    """0-pad hubs remain valid emergency landings, but powered hubs are preferred for recovery & spawning."""
+    h0 = {"id": "H_ZERO", "x": 300.0, "y": 500.0, "charge_pads": 0, "power_status": "ONLINE"}
+    h1 = {"id": "H_POW", "x": 500.0, "y": 500.0, "charge_pads": 2, "power_status": "ONLINE"}
+    state = {"tick": 50, "max_ticks": 240, "hubs": [h0, h1]}
+    pred = bot.WorldPredictor(state, {}, {}, horizon=30)
+    rec = bot.SafetyShield.best_recovery_hub(pred, 50, 380.0, 500.0, "RUNNER", 0.0, [h0, h1], 60.0)
+    assert rec is not None and rec[0]["id"] == "H_POW"
+    # Emergency: if battery can ONLY reach H_ZERO, still lands at H_ZERO safely!
+    rec_em = bot.SafetyShield.best_recovery_hub(pred, 50, 340.0, 500.0, "RUNNER", 0.0, [h0, h1], 6.0, min_margin=0.1)
+    assert rec_em is not None and rec_em[0]["id"] == "H_ZERO"
+    # Draft fleet does not spawn drones on H_ZERO when H_POW exists
+    cfg = {"fleet_budget": 400, "max_fleet_size": 4, "hubs": [h0, h1], "default_fleet": []}
+    draft = bot.draft_fleet(cfg)
+    assert draft is not None and all(d["home_hub"] == "H_POW" for d in draft)
+
+
 def test_all_hubs_outage_docks_safely_and_expired_cargo_dropped() -> None:
     """When all hubs are OUTAGE, drone docks safely; expired cargo is stripped by PreValidator."""
     hubs = [{"id": "H1", "x": 500.0, "y": 500.0, "charge_pads": 2, "power_status": "OUTAGE"}]
